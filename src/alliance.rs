@@ -1,15 +1,16 @@
 //! Alliances: a player offers another an alliance, the other accepts or
-//! turns it down.  Accepted, both pay `ALLIANCE_FISH` fish and their
-//! teams merge: allies don't throw at each other, can't take each other's
-//! igloos, and win together (conquer: their team holds every igloo;
-//! gather: the team's crystal reaches the amount times its size).
+//! turns it down.  Accepted, both pay `ALLIANCE_FISH` fish and the two are
+//! allies: they don't throw at each other, can't take each other's
+//! igloos, and win together.  An alliance is between those two only: an
+//! ally's allies are not mine (A + B and B + C leaves A and C enemies).
+//! Conquer: every igloo is held by players who are all allies of each
+//! other.  Gather: a player and their allies have the amount times their
+//! number.  Either side can break an alliance at any time (no fish back).
 //!
 //! The host decides everything; the players' games hear about it through
-//! hidden "chat messages" (see `plugins::TIMER_FROM`), which older
-//! versions leave out.
+//! control messages (`net::Msg::Control`).
 
 use crate::net::Msg;
-use crate::plugins::TIMER_FROM;
 use crate::world::*;
 
 /// What an alliance costs each side.
@@ -19,17 +20,20 @@ pub const OFFER_MS: u32 = 60_000;
 
 const OFFER_PREFIX: &str = "#ally-offer ";
 const ANSWER_PREFIX: &str = "#ally-answer ";
-const TEAMS_PREFIX: &str = "#ally-teams ";
+const PAIRS_PREFIX: &str = "#ally-pairs ";
 const OFFERS_PREFIX: &str = "#ally-offers ";
 const NOTE_PREFIX: &str = "#ally-note ";
+const BREAK_PREFIX: &str = "#ally-break ";
+
+/// An alliance as it is kept: the smaller id first.
+fn pair(a: Pid, b: Pid) -> (Pid, Pid) {
+    (a.min(b), a.max(b))
+}
 
 /// Are these two players allies?
 pub fn allied(w: &World, a: Option<Pid>, b: Option<Pid>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) if a != b => match (w.teams.get(&a), w.teams.get(&b)) {
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        },
+        (Some(a), Some(b)) if a != b => w.alliances.contains(&pair(a, b)),
         _ => false,
     }
 }
@@ -39,12 +43,22 @@ pub fn friendly(w: &World, a: Option<Pid>, b: Option<Pid>) -> bool {
     a == b || allied(w, a, b)
 }
 
-/// A player and its allies.
-pub fn team_of(w: &World, p: Pid) -> Vec<Pid> {
-    match w.teams.get(&p) {
-        Some(t) => w.teams.iter().filter(|(_, x)| *x == t).map(|(&q, _)| q).collect(),
-        None => vec![p],
-    }
+/// A player and the players they made an alliance with (the player
+/// first; not their allies' allies).
+pub fn side_of(w: &World, p: Pid) -> Vec<Pid> {
+    let mut out = vec![p];
+    out.extend(allies_of(w, p));
+    out
+}
+
+/// The players `p` made an alliance with.
+pub fn allies_of(w: &World, p: Pid) -> Vec<Pid> {
+    w.alliances.iter().filter_map(|&(a, b)| if a == p { Some(b) } else if b == p { Some(a) } else { None }).collect()
+}
+
+/// Are all these players allies of each other?
+pub fn all_allied(w: &World, players: &[Pid]) -> bool {
+    players.iter().enumerate().all(|(i, &a)| players[i + 1..].iter().all(|&b| a == b || allied(w, Some(a), Some(b))))
 }
 
 /// Still in the game (has an igloo).
@@ -133,25 +147,11 @@ pub fn answer(w: &mut World, from: Pid, to: Pid, accept: bool) {
     }
     pay(w, from, ALLIANCE_FISH);
     pay(w, to, ALLIANCE_FISH);
-    // the two teams become one
-    let t = w.teams.get(&from).or_else(|| w.teams.get(&to)).copied().unwrap_or_else(|| {
-        w.next_team += 1;
-        w.next_team
-    });
-    let members: Vec<Pid> = team_of(w, from).into_iter().chain(team_of(w, to)).collect();
-    for p in &members {
-        w.teams.insert(*p, t);
-    }
-    // offers inside the new team are moot
-    let teams = w.teams.clone();
-    w.offers.retain(|o| teams.get(&o.0).is_none() || teams.get(&o.0) != teams.get(&o.1));
-    let names: Vec<String> = members.iter().map(|&p| w.player_name(p)).collect();
-    if members.len() > 2 {
-        announce(w, &format!("{} and {} are now allies: the alliance is {}", a, b, names.join(", ")));
-    } else {
-        announce(w, &format!("{} and {} are now allies", a, b));
-    }
-    send_teams(w);
+    w.alliances.insert(pair(from, to));
+    // (an offer back the other way is moot now)
+    w.offers.retain(|o| pair(o.0, o.1) != pair(from, to));
+    announce(w, &format!("{} and {} are now allies", a, b));
+    send_pairs(w);
     send_offers(w);
     // their penguins stop going for each other
     for u in 0..w.units.len() {
@@ -160,6 +160,23 @@ pub fn answer(w: &mut World, from: Pid, to: Pid, accept: bool) {
                 w.units[u].targeted_unit = None;
             }
         }
+    }
+    crate::plugins::check_victory(w);
+}
+
+/// `p` breaks their alliance with `q` (host / single player); their other
+/// alliances stay.
+pub fn break_with(w: &mut World, p: Pid, q: Pid) {
+    if !w.alliances.remove(&pair(p, q)) {
+        note(w, p, &format!("You are not allied with {}", w.player_name(q)));
+        return;
+    }
+    let (a, b) = (w.player_name(p), w.player_name(q));
+    announce(w, &format!("{} broke the alliance with {}", a, b));
+    send_pairs(w);
+    // a computer player left behind doesn't forget it
+    if w.players.get(&q).is_some_and(|pl| pl.kind == PlayerKind::Ai) {
+        crate::ai::betrayed(w, q, p);
     }
     crate::plugins::check_victory(w);
 }
@@ -201,16 +218,16 @@ fn hidden(w: &mut World, msg: String, to: Option<crate::net::ConnId>) {
     if w.role != Role::Server {
         return;
     }
-    let m = Msg::ChatMessage { msg, from_id: TIMER_FROM, to_id: 0xffff };
+    let m = Msg::Control { text: msg };
     match to {
         Some(c) => w.send_to(m, &[c], &[]),
         None => w.send(m),
     }
 }
 
-fn teams_line(w: &World) -> String {
-    let t: Vec<String> = w.teams.iter().map(|(p, t)| format!("{}:{}", p, t)).collect();
-    format!("{}{}", TEAMS_PREFIX, t.join(","))
+fn pairs_line(w: &World) -> String {
+    let t: Vec<String> = w.alliances.iter().map(|(a, b)| format!("{}:{}", a, b)).collect();
+    format!("{}{}", PAIRS_PREFIX, t.join(","))
 }
 
 fn offers_line(w: &World) -> String {
@@ -219,8 +236,8 @@ fn offers_line(w: &World) -> String {
     format!("{}{}", OFFERS_PREFIX, o.join(","))
 }
 
-fn send_teams(w: &mut World) {
-    let l = teams_line(w);
+fn send_pairs(w: &mut World) {
+    let l = pairs_line(w);
     hidden(w, l, None);
 }
 
@@ -231,7 +248,7 @@ fn send_offers(w: &mut World) {
 
 /// A player joined during the game: tell them how things stand.
 pub fn send_state_to(w: &mut World, c: crate::net::ConnId) {
-    let (t, o) = (teams_line(w), offers_line(w));
+    let (t, o) = (pairs_line(w), offers_line(w));
     hidden(w, t, Some(c));
     hidden(w, o, Some(c));
 }
@@ -242,6 +259,12 @@ pub fn host_message(w: &mut World, msg: &str, from: Option<Pid>) -> bool {
     if let Some(rest) = msg.strip_prefix(OFFER_PREFIX) {
         if let Ok(to) = rest.trim().parse::<Pid>() {
             offer(w, from, to);
+        }
+        return true;
+    }
+    if let Some(rest) = msg.strip_prefix(BREAK_PREFIX) {
+        if let Ok(with) = rest.trim().parse::<Pid>() {
+            break_with(w, from, with);
         }
         return true;
     }
@@ -265,7 +288,7 @@ pub fn request_offer(w: &mut World, to: Pid) {
     } else if let Some(why) = cannot_offer(w, me, to) {
         w.notice(&why);
     } else {
-        w.send(Msg::ChatMessage { msg: format!("{}{}", OFFER_PREFIX, to), from_id: TIMER_FROM, to_id: 0xffff });
+        w.send(Msg::Control { text: format!("{}{}", OFFER_PREFIX, to) });
     }
 }
 
@@ -275,7 +298,17 @@ pub fn request_answer(w: &mut World, from: Pid, accept: bool) {
     if w.is_server() {
         answer(w, from, me, accept);
     } else {
-        w.send(Msg::ChatMessage { msg: format!("{}{} {}", ANSWER_PREFIX, from, accept as u8), from_id: TIMER_FROM, to_id: 0xffff });
+        w.send(Msg::Control { text: format!("{}{} {}", ANSWER_PREFIX, from, accept as u8) });
+    }
+}
+
+/// Break my alliance with `with` (any computer).
+pub fn request_break(w: &mut World, with: Pid) {
+    let Some(me) = w.me else { return };
+    if w.is_server() {
+        break_with(w, me, with);
+    } else {
+        w.send(Msg::Control { text: format!("{}{}", BREAK_PREFIX, with) });
     }
 }
 
@@ -285,12 +318,14 @@ pub fn client_message(w: &mut World, msg: &str) -> bool {
         w.notice(rest);
         return true;
     }
-    if let Some(rest) = msg.strip_prefix(TEAMS_PREFIX) {
-        w.teams.clear();
+    if let Some(rest) = msg.strip_prefix(PAIRS_PREFIX) {
+        w.alliances.clear();
         for part in rest.split(',').filter(|s| !s.is_empty()) {
-            if let Some((p, t)) = part.split_once(':') {
-                if let (Ok(p), Ok(t)) = (p.parse::<Pid>(), t.parse::<u32>()) {
-                    w.teams.insert(p, t);
+            if let Some((a, b)) = part.split_once(':') {
+                if let (Ok(a), Ok(b)) = (a.parse::<Pid>(), b.parse::<Pid>()) {
+                    if a != b {
+                        w.alliances.insert(pair(a, b));
+                    }
                 }
             }
         }

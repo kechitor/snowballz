@@ -1,5 +1,5 @@
 //! The menu that Escape opens during a game: Return to game / Settings /
-//! Quit game.  In a single player game the game pauses while it is open.
+//! Quit game (online: End match / Leave match, back to the lobby).  In a single player game the game pauses while it is open.
 
 use crate::backgrounds;
 use crate::gfx;
@@ -29,17 +29,17 @@ fn to_design(v: &View, p: (i32, i32)) -> (i32, i32) {
 }
 
 impl GameMenu {
-    /// `title`: "Game paused", "You were defeated", ...;
-    /// `note`: a line under the buttons (like "Quitting ends the game for
-    /// everybody"), if any.
-    pub fn new(title: &str, note: Option<&str>) -> GameMenu {
+    /// `title`: "Game paused", "You were defeated", ...; `quit`: the last
+    /// button ("Quit game", "End match", ...); `note`: a line under the
+    /// buttons, if any.
+    pub fn new(title: &str, quit: &str, note: Option<&str>) -> GameMenu {
         // the main page: a title and three buttons, in the middle
         let mut panel = Panel::new(0, 12, 20);
         let mut t = Label::new(title, 20, 0, 0);
         t.min_width = 240;
         t.set_text(title);
         panel.add_row(vec![Widget::Label(t)]);
-        for (text, action) in [("Return to game", Action::Resume), ("Settings", Action::Page(1)), ("Quit game", Action::Exit)] {
+        for (text, action) in [("Return to game", Action::Resume), ("Settings", Action::Page(1)), (quit, Action::Exit)] {
             let mut b = Button::new(text, action);
             b.min_width = 240;
             b.set_text(text);

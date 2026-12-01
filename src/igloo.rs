@@ -1,5 +1,15 @@
 //! Igloos (buildings/building.py + buildings/igloo.py): warming penguins
 //! up, being taken over, smoke.
+//!
+//! Taking an igloo over goes by how many penguins of each team are inside.
+//! The defenders (the owner's penguins) count against the invading team
+//! with the most penguins inside (on a tie, the one whose penguin went in
+//! last): while that team still has more penguins inside than the
+//! defenders, the takeover goes up, else it goes down, both at
+//! TAKEOVER_TIME for the whole way. At 100% the leading team takes the
+//! igloo; back at 0% the invaders are thrown out.
+
+use std::collections::BTreeMap;
 
 use crate::world::*;
 
@@ -43,15 +53,7 @@ fn unit_exit(w: &mut World, bi: usize, ui: usize) -> Step {
 pub fn in_building(w: &mut World, bi: usize, ui: usize) -> Step {
     let now = w.now();
     if w.buildings[bi].jeopardy {
-        let up = w.units[ui].player;
-        if up != w.buildings[bi].player {
-            if w.buildings[bi].jeopardy_count.wrapping_add(TAKEOVER_TIME) <= now {
-                // takeover!
-                let r = w.buildings[bi].region;
-                w.set_region_player(r, up);
-                w.set_jeopardy(bi, false);
-            }
-        }
+        // nobody leaves during an invasion (see `tick`)
         return Step::Wait;
     }
     if let Some(t) = w.units[ui].switch_done_at {
@@ -88,34 +90,14 @@ pub fn in_building(w: &mut World, bi: usize, ui: usize) -> Step {
     Step::Wait
 }
 
-/// A penguin goes in: an enemy puts the igloo in jeopardy, a warm
-/// snowballer of the owner saves it and kicks enemies out.
+/// A penguin goes in (what that does to an invasion: see `tick`).
 pub fn unit_enter(w: &mut World, bi: usize, ui: usize) {
     let up = w.units[ui].player;
     let owner = w.buildings[bi].player;
-    if up != owner {
-        w.buildings[bi].player_taking_over = up;
-        w.set_jeopardy(bi, true);
-        w.buildings[bi].jeopardy_count = w.now();
-    }
-    if w.units[ui].warmth > 4 {
-        let snowballer = w.units[ui].kind == UnitKind::Snowballer;
-        if w.buildings[bi].jeopardy && up == owner && snowballer {
-            // building saved!
-            w.set_jeopardy(bi, false);
-        }
-        if snowballer {
-            let kick: Vec<usize> = w.buildings[bi]
-                .units_in_building
-                .iter()
-                .copied()
-                .filter(|&o| w.units[o].player != up && w.units[o].player != owner)
-                .collect();
-            for o in kick {
-                w.set_warmth(o, 4);
-                unit_exit(w, bi, o);
-            }
-        }
+    if let Some(team) = w.igloo_player(ui) {
+        // (for a tie between invaders: the last one in leads)
+        let now = w.now();
+        w.buildings[bi].entered_at.insert(team, now);
     }
     if up == owner {
         // the penguin now lives here (keep the igloos' lists right, or a
@@ -127,6 +109,92 @@ pub fn unit_enter(w: &mut World, bi: usize, ui: usize) {
         }
         w.units[ui].igloo = bi;
     }
+}
+
+/// (host) Once a frame: each igloo's invasion goes on - the counts, the
+/// team in the lead, the takeover's progress; the takeover itself, or the
+/// invaders thrown out.
+pub fn tick(w: &mut World) {
+    if !w.is_server() || !w.started {
+        return;
+    }
+    let now = w.now();
+    for bi in 0..w.buildings.len() {
+        let owner = w.buildings[bi].player;
+        // the penguins inside, per team
+        let mut counts: BTreeMap<Pid, u16> = BTreeMap::new();
+        for &u in &w.buildings[bi].units_in_building {
+            if let Some(team) = w.igloo_player(u) {
+                *counts.entry(team).or_insert(0) += 1;
+            }
+        }
+        let defenders = owner.and_then(|o| counts.get(&o).copied()).unwrap_or(0);
+        let mut invaders: Vec<(Pid, u16)> = counts.iter().filter(|&(&p, _)| Some(p) != owner).map(|(&p, &n)| (p, n)).collect();
+        if invaders.is_empty() {
+            if w.buildings[bi].jeopardy {
+                end_siege(w, bi);
+            }
+            continue;
+        }
+        // the team in the lead first: the most penguins inside, on a tie
+        // the one that went in last
+        let entered = |p: Pid| w.buildings[bi].entered_at.get(&p).copied().unwrap_or(0);
+        invaders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| (entered(b.0).wrapping_sub(now) as i32).cmp(&(entered(a.0).wrapping_sub(now) as i32))));
+        let (leader, n) = invaders[0];
+        let rising = n > defenders;
+
+        let b = &w.buildings[bi];
+        let progress = siege_progress(b, now);
+        let mut shown: Vec<(Pid, u16)> = owner.map(|o| vec![(o, defenders)]).unwrap_or_default();
+        shown.extend(invaders.iter().copied());
+        let changed = !b.jeopardy || b.player_taking_over != Some(leader) || b.siege_rising != rising || b.siege_counts != shown;
+
+        if changed && std::env::var("SNOWBALLZ_SIEGE_LOG").is_ok() {
+            println!("SIEGE t={} igloo={} owner={:?} counts={:?} leader={} lead={:+} progress={}% {}", now, bi, owner, shown, leader, n as i32 - defenders as i32, progress * 100 / TAKEOVER_TIME, if rising { "up" } else { "down" });
+        }
+        if rising && progress >= TAKEOVER_TIME {
+            // takeover! (the other teams' penguins inside now have no more
+            // than the new owner's: they are thrown out next frame)
+            let r = w.buildings[bi].region;
+            w.set_region_player(r, Some(leader));
+            end_siege(w, bi);
+            continue;
+        }
+        if !rising && progress == 0 {
+            // the invasion failed (or never got going): the invaders leave
+            // (cold, so they don't walk straight back in)
+            let out: Vec<usize> = w.buildings[bi].units_in_building.iter().copied().filter(|&u| w.igloo_player(u) != owner).collect();
+            for u in out {
+                w.set_warmth(u, 4);
+                unit_exit(w, bi, u);
+            }
+            end_siege(w, bi);
+            continue;
+        }
+        if changed {
+            let b = &mut w.buildings[bi];
+            b.jeopardy = true;
+            b.player_taking_over = Some(leader);
+            b.siege_ms = progress;
+            b.siege_at = now;
+            b.siege_rising = rising;
+            b.siege_counts = shown;
+            w.send_siege(bi);
+        }
+    }
+}
+
+fn end_siege(w: &mut World, bi: usize) {
+    if std::env::var("SNOWBALLZ_SIEGE_LOG").is_ok() {
+        println!("SIEGE t={} igloo={} over: owner={:?}", w.now(), bi, w.buildings[bi].player);
+    }
+    let b = &mut w.buildings[bi];
+    b.jeopardy = false;
+    b.siege_ms = 0;
+    b.siege_rising = false;
+    b.siege_counts.clear();
+    b.entered_at.clear();
+    w.send_siege(bi);
 }
 
 /// Draw the smoke of the chimney (and make new puffs).

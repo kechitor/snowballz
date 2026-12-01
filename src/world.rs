@@ -23,7 +23,37 @@ pub const ELEV_MULT: f64 = 4.0;
 pub const IGLOO_SIZE: i32 = 4;
 pub const IGLOO_RANGE: i32 = 10;
 pub const TAKEOVER_TIME: u32 = 30000;
+/// A snow mound's top left tile in a map's resources picture.
+pub const SNOW_COLOR: [u8; 4] = [255, 255, 255, 255];
 pub const SMOKE_START: (f64, f64) = (101.0, 30.0);
+
+/// The takeover's progress (ms, 0..=TAKEOVER_TIME) at time `now`: it goes
+/// up while the invaders in the lead outnumber the defenders, else down,
+/// at the same speed.
+pub fn siege_progress(b: &Building, now: u32) -> u32 {
+    let dt = now.wrapping_sub(b.siege_at);
+    let dt = if (dt as i32) < 0 { 0 } else { dt };
+    if !b.jeopardy {
+        0
+    } else if b.siege_rising {
+        b.siege_ms.saturating_add(dt).min(TAKEOVER_TIME)
+    } else {
+        b.siege_ms.saturating_sub(dt)
+    }
+}
+
+/// The message with an igloo's invasion as it stands (the counts as
+/// [team, penguins, team, penguins, ...]).
+pub fn siege_msg(bi: usize, b: &Building, now: u32) -> Msg {
+    Msg::BuildingJeopardy {
+        building_id: bi as u16,
+        jeopardy: b.jeopardy as u8,
+        player_taking_over_id: b.player_taking_over.unwrap_or(0),
+        progress: siege_progress(b, now).min(u16::MAX as u32) as u16,
+        rising: b.siege_rising,
+        counts: b.siege_counts.iter().flat_map(|&(p, n)| [p, n]).collect(),
+    }
+}
 
 /// The 8 directions in sprite sheet row order.
 pub const DIRECTIONS: [(i32, i32); 8] = [(0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1)];
@@ -60,7 +90,6 @@ pub struct Tile {
 }
 
 pub struct Region {
-    pub color: [u8; 3],
     pub player: Option<Pid>,
     pub tiles: Vec<usize>,
     pub igloo: Option<usize>,
@@ -72,7 +101,18 @@ pub enum ResKind {
     IcePinnacle,
     Fish,
     Crystal,
+    /// a snow mound (`SNOW_SIZE` x `SNOW_SIZE` tiles, never runs out)
+    Snow,
 }
+
+/// A snow mound's size in tiles (each side).
+pub const SNOW_SIZE: i32 = 3;
+/// What a worker brings home from a snow mound in one trip.
+pub const SNOW_LOAD: i32 = 5;
+/// Gathering snow takes the gathering time divided by this.
+pub const SNOW_GATHER_DIV: u32 = 2;
+/// A snow mound's quantity (it never goes down).
+const SNOW_QUANTITY: i32 = 999;
 
 impl ResKind {
     pub fn name(&self) -> &'static str {
@@ -81,6 +121,7 @@ impl ResKind {
             ResKind::IcePinnacle => "icepinnacle",
             ResKind::Fish => "fish",
             ResKind::Crystal => "crystal",
+            ResKind::Snow => "snow",
         }
     }
     pub fn from_name(s: &str) -> Option<ResKind> {
@@ -89,17 +130,31 @@ impl ResKind {
             "icepinnacle" => Some(ResKind::IcePinnacle),
             "fish" => Some(ResKind::Fish),
             "crystal" => Some(ResKind::Crystal),
+            "snow" => Some(ResKind::Snow),
             _ => None,
         }
     }
     pub fn gatherable(&self) -> bool {
-        matches!(self, ResKind::Fish | ResKind::Crystal)
+        matches!(self, ResKind::Fish | ResKind::Crystal | ResKind::Snow)
     }
-    /// index in the network's holding list [None, fish, crystal]
+    /// Its place in an igloo's storage (fish, crystal, snow).
+    pub fn storage_index(&self) -> usize {
+        match self {
+            ResKind::Crystal => 1,
+            ResKind::Snow => 2,
+            _ => 0,
+        }
+    }
+    /// How many tiles each side it covers.
+    pub fn size(&self) -> i32 {
+        if *self == ResKind::Snow { SNOW_SIZE } else { 1 }
+    }
+    /// index in the network's holding list [None, fish, crystal, snow]
     pub fn holding_id(h: Option<ResKind>) -> u8 {
         match h {
             Some(ResKind::Fish) => 1,
             Some(ResKind::Crystal) => 2,
+            Some(ResKind::Snow) => 3,
             _ => 0,
         }
     }
@@ -107,6 +162,7 @@ impl ResKind {
         match i {
             1 => Some(ResKind::Fish),
             2 => Some(ResKind::Crystal),
+            3 => Some(ResKind::Snow),
             _ => None,
         }
     }
@@ -179,14 +235,25 @@ pub struct Building {
     pub tile: usize,
     pub region: usize,
     pub construction: i32,
-    /// fish, crystal
-    pub storage: [i32; 2],
+    /// fish, crystal, snow
+    pub storage: [i32; 3],
     pub units: BTreeSet<usize>,
     pub units_in_building: BTreeSet<usize>,
     pub player: Option<Pid>,
+    /// being invaded (enemy penguins inside)
     pub jeopardy: bool,
-    pub jeopardy_count: u32,
+    /// the invading team in the lead (the one the takeover is for)
     pub player_taking_over: Option<Pid>,
+    /// the takeover's progress (0..=TAKEOVER_TIME ms) at `siege_at`
+    pub siege_ms: u32,
+    pub siege_at: u32,
+    /// the progress goes up (else down) from `siege_at` on
+    pub siege_rising: bool,
+    /// penguins inside per team while invaded: the owner first, then the
+    /// invaders (the one in the lead first)
+    pub siege_counts: Vec<(Pid, u16)>,
+    /// (host) when a penguin of each team last went in
+    pub entered_at: BTreeMap<Pid, u32>,
     pub smoke: Vec<((f64, f64), i32)>,
     pub smoke_counter: u32,
     /// the penguins this igloo started the match with (in creation order)
@@ -327,15 +394,28 @@ pub struct Unit {
     /// penguin flashes blue for a moment).
     pub drawn_warmth: i32,
     pub hit_at: Option<u32>,
-    /// (workers) the wall section it builds / turns into ice / patches up
+    /// (host) when it last threw or was hit; out of combat for
+    /// `unit::REGEN_AFTER_MS` it slowly warms up (`unit::regen_tick`)
+    pub last_combat: u32,
+    /// (host) when it last warmed up that way
+    pub last_regen: u32,
+    /// (wandering) it stands about until this time
+    pub rest_until: u32,
+    /// (workers) the wall tile it builds / turns into ice / patches up /
+    /// takes down, and where it stands to do it
     pub build_wall: Option<usize>,
-    /// (snowballers) the enemy wall section it was sent to knock down
+    pub wall_spot: Option<(i32, i32)>,
+    /// (the walls, `World::wall_version`, its place was chosen for)
+    pub wall_spot_version: u32,
+    /// (snowballers) the wall tile it was sent to knock down
     pub wall_target: Option<usize>,
     /// The way round walls (see `path`): the tiles still to go, where to,
-    /// and the walls it was found for (`World::wall_version`).
+    /// and the walls it was found for (`World::wall_version`); `blocked`:
+    /// the walls close the way there off (it ends short of it).
     pub path: Vec<(i32, i32)>,
     pub path_goal: Option<(i32, i32)>,
     pub path_version: u32,
+    pub path_blocked: bool,
     /// (drawing) how far a gathering penguin is drawn from its tile: onto
     /// a ring round what it gathers, sprung there and back; its speed; and
     /// last frame's feet in its sprite and whether it was gathering then
@@ -344,6 +424,9 @@ pub struct Unit {
     pub gather_vel: (f64, f64),
     pub drawn_feet: Option<(f64, f64)>,
     pub drawn_gathering: bool,
+    /// (snowballers) keeps its place in its group's formation when ordered
+    /// about (see `formation`)
+    pub formation: bool,
 }
 
 impl Unit {
@@ -566,6 +649,8 @@ pub struct Textures {
     pub fish_empty: Tex,
     pub crystal: Tex,
     pub crystal_empty: Tex,
+    /// the two snow mounds
+    pub snow: [Tex; 2],
     pub snowball: [Tex; 2],
     pub snowparticle: Tex,
     pub smoke: Tex,
@@ -599,6 +684,10 @@ impl Textures {
             ("workerwalkfish", "workerwalkfish"),
             ("walkcrystal", "walkcrystal"),
             ("workerwalkcrystal", "workerwalkfish"),
+            ("unloadsnow", "unloadsnow"),
+            ("workerunloadsnow", "workerunloadsnow"),
+            ("walksnow", "walksnow"),
+            ("workerwalksnow", "workerwalksnow"),
         ] {
             penguins.insert(k, Penguins::load(&format!("data/{}.png", f)));
         }
@@ -617,6 +706,7 @@ impl Textures {
             fish_empty: gfx::texture_sized("data/fishempty.png", 32),
             crystal: gfx::texture_sized("data/crystal.png", 32),
             crystal_empty: gfx::texture_sized("data/crystalempty.png", 32),
+            snow: [gfx::texture_sized("data/snowmound.png", 96), gfx::texture_sized("data/snowmound2.png", 96)],
             snowball: [ss.sub(0, 0, 8, 8), ss.sub(8, 0, 8, 8)],
             snowparticle: gfx::texture_sized("data/snowparticle.png", 4),
             smoke: gfx::texture_sized("data/smoke.png", 8),
@@ -629,52 +719,7 @@ impl Textures {
     }
 }
 
-pub struct Message {
-    pub time: u32,
-    pub msg: String,
-    /// what Ctrl+C copies ("" = nothing): a chat line without the name
-    pub copy: String,
-    pub color: [f32; 3],
-    pub force_close: bool,
-    pub num_lines: usize,
-    pub active: bool,
-    pub alpha: f64,
-    pub speed: f64,
-}
-
-impl Message {
-    fn new(time: u32, msg: String, color: [f32; 3], pulsate: bool) -> Message {
-        let num_lines = msg.split('\n').count();
-        let copy = msg.clone();
-        Message { time, msg, copy, color, force_close: false, num_lines, active: pulsate, alpha: 1.0, speed: 0.05 }
-    }
-
-    pub fn animate(&mut self) {
-        if self.active {
-            self.alpha += self.speed;
-            if self.alpha > 1.0 {
-                self.alpha = 1.0;
-                self.speed = -self.speed;
-            } else if self.alpha < 0.6 {
-                self.alpha = 0.6;
-                self.speed = -self.speed;
-            }
-        }
-    }
-}
-
-/// The chat line being typed.
-#[derive(Default)]
-pub struct Chat {
-    pub chatting: bool,
-    pub msg: String,
-    pub help: String,
-    pub last_back_press: u32,
-    pub last_chat_name: String,
-    pub last_received_from: String,
-    /// ignore the text event of the key that opened the chat
-    pub swallow_text: bool,
-}
+pub use crate::chat::{Chat, Message};
 
 pub struct Imprints {
     pub snowball: ImprintSet,
@@ -741,6 +786,8 @@ pub struct World {
     pub worker_cfg: UnitCfg,
     pub snowballer_cfg: UnitCfg,
     pub footprints: bool,
+    /// the flags beside frozen penguins (a display setting)
+    pub frozen_flags: bool,
     pub rng: Rng,
     pub tex: Textures,
     pub chat_font: Font,
@@ -750,9 +797,9 @@ pub struct World {
     pub spectating: bool,
     /// The frozen penguin clicked last (its thaw countdown stays shown).
     pub inspected: Option<usize>,
-    /// The last place the player sent penguins to, and which ones (a
-    /// second order there makes them run past the enemies).
-    pub last_order: Option<((i32, i32), BTreeSet<usize>)>,
+    /// When the player last sent penguins somewhere, and which ones (a
+    /// second order soon after makes them run past the enemies).
+    pub last_order: Option<(u32, BTreeSet<usize>)>,
     /// When the next power-ups drop (game time), and when the last ones
     /// did (for the countdown on the screen).
     pub powerup_drop_at: Option<u32>,
@@ -761,14 +808,16 @@ pub struct World {
     /// Alliances: each allied player's team (players without one are on
     /// their own), the offers waiting for an answer (from, to, when) and
     /// whether the alliances panel is open.
-    pub teams: BTreeMap<Pid, u32>,
-    pub next_team: u32,
+    /// who made an alliance with whom (the smaller id first)
+    pub alliances: BTreeSet<(Pid, Pid)>,
     pub offers: Vec<(Pid, Pid, u32)>,
     pub diplomacy_open: bool,
+    /// "Break alliance" clicked once: with whom, when (real time)
+    pub break_confirm: Option<(Pid, u32)>,
     pub powerup_dropped_at: Option<u32>,
     pub holding_mouse: bool,
-    /// Snow wall sections, and planning them: the mode (B / U) and which
-    /// way the wall piece being placed lies (`wall::ROTATIONS`).
+    /// Snow wall tiles, and planning them: the mode (B / U / T) and the
+    /// mouse drag (a wall's line, or a box round tiles).
     pub walls: Vec<crate::wall::Wall>,
     /// Goes up whenever a wall tile goes up or comes down (paths round the
     /// walls are found again).
@@ -782,7 +831,7 @@ pub struct World {
     pub started_at: u32,
     pub match_ms: Option<u32>,
     pub wall_mode: Option<crate::wall::WallMode>,
-    pub wall_rot: usize,
+    pub wall_drag: Option<crate::wall::Drag>,
 }
 
 pub const UNIT_NODE: i32 = 7;
@@ -881,6 +930,7 @@ impl World {
             worker_cfg: UnitCfg::default(),
             snowballer_cfg: UnitCfg { max_warmth: 10, ..Default::default() },
             footprints: settings::get_option("footprints") != "0",
+            frozen_flags: settings::get_option("flags") != "0",
             rng: Rng::from_time(),
             tex: Textures::load(),
             chat_font,
@@ -891,10 +941,10 @@ impl World {
             last_order: None,
             powerup_drop_at: None,
             last_squad_tap: None,
-            teams: BTreeMap::new(),
-            next_team: 0,
+            alliances: BTreeSet::new(),
             offers: Vec::new(),
             diplomacy_open: false,
+            break_confirm: None,
             powerup_dropped_at: None,
             holding_mouse: false,
             walls: Vec::new(),
@@ -904,7 +954,7 @@ impl World {
             started_at: 0,
             match_ms: None,
             wall_mode: None,
-            wall_rot: 0,
+            wall_drag: None,
         };
 
         // regions and terrain (regions in the order the Python version made
@@ -916,7 +966,7 @@ impl World {
                 let p = rimage.get(x as usize, y as usize);
                 let rn = [p[0], p[1], p[2]];
                 let ri = *region_of.entry(rn).or_insert_with(|| {
-                    w.regions.push(Region { color: rn, player: None, tiles: Vec::new(), igloo: None });
+                    w.regions.push(Region { player: None, tiles: Vec::new(), igloo: None });
                     w.regions.len() - 1
                 });
                 let mut kind = TileKind::Snow;
@@ -993,6 +1043,10 @@ impl World {
                     Some((ResKind::Fish, 7, w.tex.fish, Some(w.tex.fish_empty)))
                 } else if c == [255, 0, 255, 255] {
                     Some((ResKind::Crystal, 7, w.tex.crystal, Some(w.tex.crystal_empty)))
+                } else if c == SNOW_COLOR {
+                    // (the top left tile of a mound)
+                    w.add_snow(x, y);
+                    None
                 } else {
                     None
                 };
@@ -1005,12 +1059,164 @@ impl World {
                 }
             }
         }
+        // (a map without snow mounds: one between each two neighbouring
+        // igloos, so walls can be built; an odd igloo out shares one more
+        // with its nearest neighbour)
+        if !w.resources.iter().any(|r| r.kind == ResKind::Snow) {
+            for (a, b) in w.snow_pairs() {
+                if let Some((x, y)) = w.snow_spot_between(a, b) {
+                    w.add_snow(x, y);
+                }
+            }
+        }
 
         // plugins
         if w.is_server() {
             w.plugins = plugins::init(&mut w)?;
         }
         Ok(w)
+    }
+
+    /// Can a snow mound have its top left tile here?
+    pub fn snow_fits(&self, x: i32, y: i32) -> bool {
+        for yy in 0..SNOW_SIZE {
+            for xx in 0..SNOW_SIZE {
+                let Some(ti) = self.tile_index(x + xx, y + yy) else { return false };
+                let t = &self.tiles[ti];
+                if t.kind != TileKind::Snow || t.building.is_some() || t.resource.is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Put a snow mound with its top left tile at (x, y) (if it fits).
+    pub fn add_snow(&mut self, x: i32, y: i32) {
+        if !self.snow_fits(x, y) {
+            return;
+        }
+        let root = self.tile_index(x, y).unwrap();
+        // (the two mounds, mixed by place: the same in every player's game)
+        let image = self.tex.snow[((x * 7 + y * 3) & 1) as usize];
+        // its picture stands on the middle of its tiles, on the ground of
+        // its bottom row
+        let low = self.tile_index(x + SNOW_SIZE / 2, y + SNOW_SIZE - 1).map(|t| self.tiles[t].elevation).unwrap_or(0.0);
+        let rx = (x * 32) as f64 + (SNOW_SIZE * 32) as f64 / 2.0 - image.w as f64 / 2.0;
+        let ry = ((y + SNOW_SIZE) * 32) as f64 - image.h as f64 - low * ELEV_MULT;
+        let ri = self.resources.len();
+        self.resources.push(Resource { tile: root, kind: ResKind::Snow, quantity: SNOW_QUANTITY, image, empty_image: None, x: rx, y: ry });
+        for yy in 0..SNOW_SIZE {
+            for xx in 0..SNOW_SIZE {
+                let ti = self.tile_index(x + xx, y + yy).unwrap();
+                self.tiles[ti].resource = Some(ri);
+            }
+        }
+    }
+
+    /// The igloos that share a snow mound on a map without any: every
+    /// igloo paired with a neighbour (with an odd number, the one left out
+    /// gets a pair of its own with its nearest neighbour),
+    /// the pairs chosen so their distances (squared) add up to the least,
+    /// so no two igloos far apart are left to share one.
+    fn snow_pairs(&self) -> Vec<(usize, usize)> {
+        let n = self.buildings.len();
+        let door = |b: usize| (self.buildings[b].x as i64, self.buildings[b].y as i64);
+        let cost = |a: usize, b: usize| {
+            let (p, q) = (door(a), door(b));
+            (p.0 - q.0).pow(2) + (p.1 - q.1).pow(2)
+        };
+        if n < 2 {
+            return Vec::new();
+        }
+        if n > 16 {
+            // (a lot of igloos: the nearest two first)
+            let mut all: Vec<(i64, usize, usize)> = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b))).map(|(a, b)| (cost(a, b), a, b)).collect();
+            all.sort();
+            let mut used = vec![false; n];
+            let mut pairs = Vec::new();
+            for (_, a, b) in all {
+                if !used[a] && !used[b] {
+                    used[a] = true;
+                    used[b] = true;
+                    pairs.push((a, b));
+                }
+            }
+            Self::odd_one_out(&mut pairs, n, &cost);
+            return pairs;
+        }
+        // the best pairing of the igloos not in `mask` (`skip`: one may
+        // still be left out), by their lowest number first
+        fn best(mask: usize, skip: bool, n: usize, cost: &dyn Fn(usize, usize) -> i64, memo: &mut std::collections::HashMap<(usize, bool), (i64, Vec<(usize, usize)>)>) -> (i64, Vec<(usize, usize)>) {
+            let full = (1 << n) - 1;
+            if mask == full {
+                return (0, Vec::new());
+            }
+            if let Some(r) = memo.get(&(mask, skip)) {
+                return r.clone();
+            }
+            let i = (0..n).find(|&i| mask & (1 << i) == 0).unwrap();
+            let mut out: Option<(i64, Vec<(usize, usize)>)> = None;
+            if skip {
+                out = Some(best(mask | (1 << i), false, n, cost, memo));
+            }
+            for j in i + 1..n {
+                if mask & (1 << j) == 0 {
+                    let (c, mut p) = best(mask | (1 << i) | (1 << j), skip, n, cost, memo);
+                    let c = c + cost(i, j);
+                    if out.as_ref().is_none_or(|o| c < o.0) {
+                        p.insert(0, (i, j));
+                        out = Some((c, p));
+                    }
+                }
+            }
+            let r = out.unwrap_or((i64::MAX / 4, Vec::new()));
+            memo.insert((mask, skip), r.clone());
+            r
+        }
+        let mut pairs = best(0, n % 2 == 1, n, &cost, &mut std::collections::HashMap::new()).1;
+        Self::odd_one_out(&mut pairs, n, &cost);
+        pairs
+    }
+
+    /// With an odd number of igloos, the one left out shares a mound with
+    /// its nearest neighbour too.
+    fn odd_one_out(pairs: &mut Vec<(usize, usize)>, n: usize, cost: &dyn Fn(usize, usize) -> i64) {
+        let Some(k) = (0..n).find(|&k| !pairs.iter().any(|&(a, b)| a == k || b == k)) else { return };
+        if let Some(j) = (0..n).filter(|&j| j != k).min_by_key(|&j| cost(k, j)) {
+            pairs.push((k.min(j), k.max(j)));
+        }
+    }
+
+    /// Where the snow mound two igloos share goes: on snow about halfway
+    /// between their doors, as near the same way from both as the ground
+    /// allows (the top left tile).
+    fn snow_spot_between(&self, a: usize, b: usize) -> Option<(i32, i32)> {
+        let (pa, pb) = ((self.buildings[a].x, self.buildings[a].y), (self.buildings[b].x, self.buildings[b].y));
+        let mid = ((pa.0 + pb.0) as f64 / 2.0, (pa.1 + pb.1) as f64 / 2.0);
+        let d = |p: (i32, i32), q: (f64, f64)| ((p.0 as f64 - q.0).powi(2) + (p.1 as f64 - q.1).powi(2)).sqrt();
+        let r = (d(pa, (pb.0 as f64, pb.1 as f64)) / 2.0).max(12.0) as i32;
+        let (mx, my) = (mid.0.round() as i32, mid.1.round() as i32);
+        let mut best: Option<(f64, (i32, i32))> = None;
+        for y in (my - r)..=(my + r) {
+            for x in (mx - r)..=(mx + r) {
+                let c = (x + SNOW_SIZE / 2, y + SNOW_SIZE / 2);
+                let (da, db) = (d(c, (pa.0 as f64, pa.1 as f64)), d(c, (pb.0 as f64, pb.1 as f64)));
+                // (the same way from both counts most, then near the middle)
+                let score = (da - db).abs() * 3.0 + d(c, mid);
+                if best.is_some_and(|(s, _)| s <= score) || !self.snow_fits(x, y) {
+                    continue;
+                }
+                // (clear round it, so penguins can get to it and past it,
+                // and off every igloo door)
+                let clear = (x - 1..x + SNOW_SIZE + 1).all(|xx| (y - 1..y + SNOW_SIZE + 1).all(|yy| self.tile(xx, yy).is_some_and(|t| t.building.is_none() && t.resource.is_none())));
+                let off_doors = !self.buildings.iter().any(|o| (o.x - c.0).abs().max((o.y - c.1).abs()) < 5);
+                if clear && off_doors {
+                    best = Some((score, (x, y)));
+                }
+            }
+        }
+        best.map(|b| b.1)
     }
 
     fn add_igloo(&mut self, x: i32, y: i32) -> Result<(), String> {
@@ -1038,13 +1244,17 @@ impl World {
             tile: root,
             region,
             construction: 100,
-            storage: [0, 0],
+            storage: [0, 0, 0],
             units: BTreeSet::new(),
             units_in_building: BTreeSet::new(),
             player: None,
             jeopardy: false,
-            jeopardy_count: 0,
             player_taking_over: None,
+            siege_ms: 0,
+            siege_at: 0,
+            siege_rising: false,
+            siege_counts: Vec::new(),
+            entered_at: BTreeMap::new(),
             smoke: vec![(SMOKE_START, 40)],
             smoke_counter: self.now(),
             start_units: Vec::new(),
@@ -1065,14 +1275,6 @@ impl World {
         }
         self.buildings[bi].start_units = ((self.units.len() - (workers + snowballers).max(0) as usize)..self.units.len()).collect();
         Ok(())
-    }
-
-    /// The penguins every igloo starts with on this map:
-    /// (total, snowballers the map gives by default).
-    pub fn igloo_penguins(&self) -> (u16, u16) {
-        let workers = self.config.get_int("igloo_settings", "workers").unwrap_or(0).max(0) as u16;
-        let snowballers = self.config.get_int("igloo_settings", "snowballers").unwrap_or(0).max(0) as u16;
-        (workers + snowballers, snowballers)
     }
 
     /// Give an igloo's starting penguins the chosen mix: the last
@@ -1107,6 +1309,7 @@ impl World {
         unit.target_resource = None;
         unit.gathering_from = None;
         unit.build_wall = None;
+        unit.wall_spot = None;
         unit.wall_target = None;
         unit.hunt = None;
     }
@@ -1128,6 +1331,7 @@ impl World {
             gather_vel: (0.0, 0.0),
             drawn_feet: None,
             drawn_gathering: false,
+            formation: false,
             current_frame: frame,
             anim_time: 0.0,
             group: None,
@@ -1165,11 +1369,17 @@ impl World {
             switch_done_at: None,
             drawn_warmth: cfg.max_warmth,
             hit_at: None,
+            last_combat: 0,
+            last_regen: 0,
+            rest_until: 0,
             build_wall: None,
+            wall_spot: None,
+            wall_spot_version: 0,
             wall_target: None,
             path: Vec::new(),
             path_goal: None,
             path_version: 0,
+            path_blocked: false,
         });
         self.buildings[igloo].units.insert(id);
         self.buildings[igloo].units_in_building.insert(id);
@@ -1234,29 +1444,28 @@ impl World {
         }
     }
 
-    pub fn set_jeopardy(&mut self, bi: usize, j: bool) {
-        self.buildings[bi].jeopardy = j;
+    /// Tell the players how an igloo's invasion stands.
+    pub fn send_siege(&mut self, bi: usize) {
         if self.role == Role::Server {
-            let p = self.buildings[bi].player_taking_over.unwrap_or(0);
-            self.send(Msg::BuildingJeopardy { building_id: bi as u16, jeopardy: j as u8, player_taking_over_id: p });
+            let m = siege_msg(bi, &self.buildings[bi], self.now());
+            self.send(m);
         }
     }
 
     pub fn storage_changed(&mut self, bi: usize) {
         if self.role == Role::Server {
             let s = self.buildings[bi].storage;
-            self.send(Msg::BuildingStorage { building_id: bi as u16, fish: net::clamp_i16(s[0] as f64), crystal: net::clamp_i16(s[1] as f64) });
+            self.send(Msg::BuildingStorage { building_id: bi as u16, fish: net::clamp_i16(s[0] as f64), crystal: net::clamp_i16(s[1] as f64), snow: net::clamp_i16(s[2] as f64) });
         }
     }
 
     pub fn add_storage(&mut self, bi: usize, kind: ResKind, n: i32) {
-        let i = if kind == ResKind::Crystal { 1 } else { 0 };
-        self.buildings[bi].storage[i] += n;
+        self.buildings[bi].storage[kind.storage_index()] += n;
         self.storage_changed(bi);
     }
 
     pub fn num_storage(&self, bi: usize, kind: ResKind) -> i32 {
-        self.buildings[bi].storage[if kind == ResKind::Crystal { 1 } else { 0 }]
+        self.buildings[bi].storage[kind.storage_index()]
     }
 
     pub fn set_dmo_hidden(&mut self, di: usize, h: bool) {
@@ -1362,8 +1571,8 @@ impl World {
     /// A message only shown on this computer.
     pub fn notice(&mut self, msg: &str) {
         if self.me.is_some() {
-            let c = self.me_color();
-            self.messages.push(Message::new(self.now(), msg.to_string(), c, false));
+            let now = self.now();
+            crate::chat::push(&mut self.messages, Message::notice(now, msg));
         }
     }
 
@@ -1377,14 +1586,9 @@ impl World {
         }
     }
 
-    pub fn clear_messages(&mut self) {
-        for m in self.messages.iter_mut() {
-            m.force_close = true;
-        }
-    }
-
     /// Show a chat message here.
     pub fn display_chat(&mut self, msg: &str, from: Pid, to: Option<Pid>) {
+        use crate::chat::Kind;
         let now = self.now();
         let fc = self.glcolor(Some(from));
         let from_name = self.player_name(from);
@@ -1392,12 +1596,11 @@ impl World {
             Some(to) => {
                 let to_name = self.player_name(to);
                 if Some(from) == self.me {
-                    self.messages.push(Message::new(now, format!(">{}: {}", to_name, msg), fc, false));
-                    self.messages.last_mut().unwrap().copy = msg.to_string();
+                    let tc = self.glcolor(Some(to));
+                    crate::chat::push(&mut self.messages, Message::chat(now, Kind::WhisperTo, &to_name, msg, tc));
                 }
                 if Some(to) == self.me {
-                    self.messages.push(Message::new(now, format!("{} > {}", from_name, msg), fc, true));
-                    self.messages.last_mut().unwrap().copy = msg.to_string();
+                    crate::chat::push(&mut self.messages, Message::chat(now, Kind::WhisperFrom, &from_name, msg, fc));
                     self.chat.last_received_from = from_name.clone();
                 }
                 let to_ai = self.players.get(&to).map(|p| p.kind == PlayerKind::Ai).unwrap_or(false);
@@ -1411,10 +1614,7 @@ impl World {
                     }
                 }
             }
-            None => {
-                self.messages.push(Message::new(now, format!("{}: {}", from_name, msg), fc, false));
-                self.messages.last_mut().unwrap().copy = msg.to_string();
-            }
+            None => crate::chat::push(&mut self.messages, Message::chat(now, Kind::Say, &from_name, msg, fc)),
         }
     }
 
@@ -1437,6 +1637,11 @@ impl World {
         } else {
             self.send(m);
         }
+    }
+
+    /// The other players' names (for completing them in the chat).
+    pub fn other_names(&self) -> Vec<String> {
+        self.players.values().filter(|p| Some(p.id) != self.me).map(|p| p.name.clone()).collect()
     }
 
     /// A player types a line: "/say text", ">name text" or just text.
@@ -1507,9 +1712,9 @@ impl World {
         out
     }
 
-    pub fn shutdown_net(&mut self) {
+    pub fn shutdown_net(&mut self, reason: &str) {
         if let Some(mut n) = self.net.take() {
-            n.shutdown();
+            n.shutdown(reason);
         }
     }
 }

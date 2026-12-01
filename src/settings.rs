@@ -148,12 +148,6 @@ pub fn set_last_host(host: &str) {
     save();
 }
 
-/// The relay server for game codes set in the settings file ([network]
-/// relay), if any.
-pub fn relay() -> Option<String> {
-    with(|c| c.get("network", "relay").map(|v| v.trim().to_string())).filter(|v| !v.is_empty())
-}
-
 /// Open the port on the router automatically when hosting ([network]
 /// upnp = 0 turns it off; so does SNOWBALLZ_NO_UPNP).
 pub fn upnp_enabled() -> bool {

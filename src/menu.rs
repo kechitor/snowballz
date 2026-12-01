@@ -167,6 +167,7 @@ pub fn settings_panel(in_game: bool) -> Panel {
     option_row(&mut panel, "daynight", &["0", "1"], "Day/Night cycles", &["Off", "On"]);
     option_row(&mut panel, "smoke", &["0", "1"], "Smoke", &["Off", "On"]);
     option_row(&mut panel, "footprints", &["0", "1"], "Footprints", &["Off", "On"]);
+    option_row(&mut panel, "flags", &["0", "1"], "Frozen penguin flags", &["Off", "On"]);
     option_row(&mut panel, "snowballdetail", &["1", "2", "3"], "Snowball detail", &["Low", "Medium", "High"]);
     if !in_game {
         option_row(&mut panel, "ailevel", &["0", "1", "2"], "Computer players", &["Easy", "Normal", "Hard"]);
@@ -315,8 +316,8 @@ impl Menu {
         );
         for (i, line) in [
             "Host a game: your computer runs the game for everybody.",
-            "The lobby shows the code (or address) to give your friends.",
-            "Join a game: type or paste the host's code or address.",
+            "The lobby shows the address to give your friends.",
+            "Join a game: type or paste the host's address.",
         ]
         .iter()
         .enumerate()
@@ -329,7 +330,7 @@ impl Menu {
         address.max_len = 64;
         address.submit = Some(Action::Join);
         let mut row = vec![
-            Widget::Label(Label::new("Code or address:", 20, 0, 0)),
+            Widget::Label(Label::new("Host address:", 20, 0, 0)),
             Widget::Input(address),
             Widget::Button(Button::new("Go!", Action::Join)),
         ];

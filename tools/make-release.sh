@@ -6,11 +6,6 @@
 #                                    when appimagetool is installed or
 #                                    $APPIMAGETOOL points to it)
 #   tools/make-release.sh macos   -> dist/snowballz-<version>-macos.zip
-#   tools/make-release.sh relay [target] [arch]
-#                                 -> dist/snowballz-relay-<version>-linux-<arch>.tar.gz
-#                                    (the relay server for game codes; target
-#                                    e.g. x86_64-unknown-linux-musl, a static
-#                                    program that runs on any Linux)
 #
 # Linux: bundles the system's SDL2 (install libsdl2-2.0-0 first) as a
 # fallback in lib/.  macOS: builds a universal binary when both Apple
@@ -137,29 +132,8 @@ macos)
     (cd dist && rm -f "$name.zip" && ditto -c -k --keepParent "$name" "$name.zip")
     echo "dist/$name.zip"
     ;;
-relay)
-    target=${2:-}
-    arch=${3:-x64}
-    if [ -n "$target" ]; then
-        cargo build --release --locked --bin snowballz-relay --target "$target"
-        bin="target/$target/release/snowballz-relay"
-    else
-        cargo build --release --locked --bin snowballz-relay
-        bin="target/release/snowballz-relay"
-    fi
-    name="snowballz-relay-$VERSION-linux-$arch"
-    out="dist/$name"
-    rm -rf "$out"
-    mkdir -p "$out"
-    cp "$bin" "$out/"
-    strip "$out/snowballz-relay" 2>/dev/null || true
-    sed "s/@VERSION@/$VERSION/g" tools/release/RELAY-SERVER.txt > "$out/README.txt"
-    cp tools/release/snowballz-relay.service LICENSE "$out/"
-    tar -C dist -czf "dist/$name.tar.gz" "$name"
-    echo "dist/$name.tar.gz"
-    ;;
 *)
-    echo "usage: $0 [linux|macos|relay]   (Windows: tools\\make-release.ps1)" >&2
+    echo "usage: $0 [linux|macos]   (Windows: tools\\make-release.ps1)" >&2
     exit 2
     ;;
 esac

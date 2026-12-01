@@ -4,7 +4,7 @@
 //!     snowballz                       the menu
 //!     snowballz --single [map]        a single player game, no menu
 //!     snowballz --server [map]        host an online game, no menu
-//!     snowballz --client <address>    join an online game (address or game code), no menu
+//!     snowballz --client <address>    join an online game, no menu
 
 // Release builds on Windows are a GUI program (no console window).
 #![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
@@ -31,6 +31,7 @@ macro_rules! eprint {
 }
 
 mod ai;
+mod chat;
 mod alerts;
 mod alliance;
 mod audio;
@@ -42,6 +43,7 @@ mod display;
 mod editmap;
 mod editor;
 mod effects;
+mod formation;
 mod game;
 mod game_menu;
 mod gfx;
@@ -52,14 +54,13 @@ mod image;
 mod inflate;
 mod ini;
 mod jpeg;
+mod lobby;
 mod menu;
 mod net;
 mod online;
 mod path;
 mod plugins;
 mod png;
-mod relay;
-mod relay_common;
 mod rng;
 mod sdl;
 mod settings;
@@ -129,7 +130,7 @@ pub fn quit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-fn menu_music() {
+pub(crate) fn menu_music() {
     audio::play(&["main_menu.ogg".to_string()], -1);
 }
 
@@ -138,7 +139,7 @@ fn main() {
     find_root();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: snowballz [--single [map] | --server [map] | --client <game code | address[:port]>]");
+        println!("usage: snowballz [--single [map] | --server [map] | --client <address[:port]>]");
         return;
     }
     if let Some(t) = std::env::var("SNOWBALLZ_TIMESCALE").ok().and_then(|v| v.parse().ok()) {

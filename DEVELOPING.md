@@ -39,29 +39,28 @@ Making releases
   `VERSION` file (it can have four numbers, like `0.9.8.1`); use the same
   number for the release tag (`v0.9.8.1`).
 
-Game codes: the relay server
-----------------------------
-Game codes go through a **relay server**, a small program
-(`snowballz-relay`, in `src/bin/`) on a computer the internet can reach,
-for example a small cloud server. The host and the players all connect *to*
-the relay, and it passes the game's traffic between them, so no router
-needs any settings.
+Online play
+-----------
+The host's game is the server; players connect to it directly (TCP port
+5555, IPv4 and IPv6). There is no relay or other server in between.
 
-* Each release has `snowballz-relay-<version>-linux-x64.tar.gz` and
-  `-linux-arm64.tar.gz` (static programs for any Linux). Their `README.txt`
-  explains the setup: copy the program, start the included systemd service,
-  and allow TCP port 5555 in the server's firewall.
-* Then put the server's address (`host:port`) in the **`RELAY`** file and
-  make a release: every copy of that release shows a game code when hosting.
-  Without an address in `RELAY` the game has no codes (addresses work as
-  usual). A player can also set or override it in the settings file:
-  `[network]` `relay = host:port` (`off` turns codes off).
-* The host and the players must use the same relay. One small relay serves
-  many games; it keeps no files and logs no addresses.
-* `cargo run --release --bin snowballz-relay -- --port 5555` runs one for
-  testing (`SNOWBALLZ_RELAY=127.0.0.1:5555` points the game at it).
-* Automatic port opening (UPnP) can be turned off with `upnp = 0` in the
-  `[network]` section of the settings file.
+* The host asks the router to open the port (UPnP); `upnp = 0` in the
+  `[network]` section of the settings file turns that off.
+* `net.rs` is the connection layer: length-prefixed frames, a handshake
+  (`Hello` -> `Welcome` / `Refused`, which checks both sides run the same
+  protocol, `net::PROTOCOL`), pings every second with a 15 second timeout,
+  and one writer thread per connection that sends everything queued at
+  once. Bump `PROTOCOL` whenever a message changes.
+* `game.rs` keeps the lobby (who is in, the next map) and its connections
+  across matches; `lobby.rs` draws it. A match starts with `MatchLoad`;
+  each player loads the map, says `ClientFinishedLoading` and gets the
+  whole match as it stands (`send_match_state`: players, igloos, penguins,
+  walls, alliances, power-ups...), which is also how players join a match
+  that is already running. `MatchEnd` sends everybody back to the lobby.
+* What has no message of its own (walls, alliances, power-up timers,
+  statistics, class changes, computer players' levels) goes as
+  `Msg::Control` text, handled by the modules' `host_message` /
+  `client_message`.
 
 How the game is built
 ---------------------
@@ -78,8 +77,8 @@ is a port to Rust. Its modules, next to the Python ones:
 | `snowball.py` | `snowball.rs`, `effects.rs` |
 | `buildings/*` | `igloo.rs` |
 | `ai.py` | `ai.rs` |
-| `networking.py` | `net.rs` (a reader and a writer thread per connection; IPv4 + IPv6) |
-| - | `upnp.rs` (router port forwarding: SSDP + SOAP), `online.rs` (hosting status), `relay.rs` + `relay_common.rs` (game codes), `bin/snowballz-relay.rs` (the relay server) |
+| `networking.py` | `net.rs` (framed messages, handshake, pings; a reader and a writer thread per connection; IPv4 + IPv6) |
+| - | `upnp.rs` (router port forwarding: SSDP + SOAP), `online.rs` (hosting status), `lobby.rs` (the online lobby's screen), `chat.rs` (the chat and its panel), `wall.rs` (snow walls), `path.rs` (the way round walls) |
 | `ctrl.py` | `ctrl.rs` |
 | `display.py` | `display.rs` |
 | `selectctrl.py`, `minimap.py` | `hud.rs` |
@@ -92,8 +91,8 @@ is a port to Rust. Its modules, next to the Python ones:
   SDL older than 2.0.18 the terrain is drawn as flat tiles (no elevation
   shading).
 * The settings file is the one the Python version used. The network
-  messages are the Python version's plus one for loadouts, so this version
-  can't play with the Python one.
+  messages started out as the Python version's, but are framed and have a
+  handshake now, so this version can't play with the Python one.
 * The warning sounds are made by `tools/sounds/make_sounds.py` into
   `data/sounds/` (16-bit WAV files: they can be replaced).
 * A crash report has the game, system, SDL version, video driver, renderer
@@ -159,6 +158,17 @@ points the view at a spot of the map (fractions of its size), and
 `SNOWBALLZ_SELECT=1` selects your penguins (to see the command bar), for
 screenshots with `SNOWBALLZ_SHOTS`.
 
+Snow mounds in the maps
+-----------------------
+The snow mounds of iceland, crystalcrises and whiteforest are saved in the
+maps (a white pixel at each mound's top left tile in resources.png). The
+layouts are listed in `tools/maps/place_snow_mounds.py`; change them there
+and run
+
+    python3 tools/maps/place_snow_mounds.py
+
+Maps with no mounds get them from the game (`World::snow_pairs`).
+
 Tests
 -----
 
@@ -166,10 +176,10 @@ Tests
 
 checks the decoders against every game image, map and music track (the Ogg
 Vorbis decoder matches libvorbis to within float rounding), the font, that
-the network messages are byte-for-byte the Python version's (plus the
-loadout message), the router port forwarding against a pretend router,
-IPv4 / IPv6 hosting, and the relay server (a host and a player talking
-through it).
+every network message survives its frame (and broken ones are refused
+without a crash), the handshake (welcomed and refused) and pings between a
+host and a player, the router port forwarding against a pretend router,
+IPv4 / IPv6 hosting, and the walls' geometry (lines, fronts, ice costs).
 
 For automated play the game reads a few environment variables:
 `SNOWBALLZ_AUTOPLAY=1` (the AI plays for you), `SNOWBALLZ_TIMESCALE=1000`
@@ -178,4 +188,18 @@ For automated play the game reads a few environment variables:
 `SNOWBALLZ_AUTOSTART=<ms>` (a server starts on its own),
 `SNOWBALLZ_NO_MUSIC=1`, `SNOWBALLZ_CONFIG=<ini file>`, `SNOWBALLZ_NO_UPNP=1`,
 `SNOWBALLZ_SSDP_ADDR=<ip:port>` / `SNOWBALLZ_UPNP_LOCATION=<url>` (talk to a
-test router instead of the real one), `SNOWBALLZ_RELAY=<host:port>`.
+test router instead of the real one), `SNOWBALLZ_END_AFTER=<ms>` (a host
+ends each match after that long, back to the lobby; with
+`SNOWBALLZ_AUTOSTART` the next one starts by itself),
+`SNOWBALLZ_LOBBY_SHOT=<ms>:<file.png>` (a screenshot of the lobby),
+`SNOWBALLZ_WALL_TEST=1` (walls round the other igloos and an attack on
+one; a player's workers build a wall), `SNOWBALLZ_RING_TEST=1` (a ring of
+two layers round my igloo: does anybody get shut in between them? `=2`
+lists who and where), `SNOWBALLZ_STOP_TEST=1` (my penguins stopped with
+O, then a wall planned through one of them: does it get built, and from
+which side do the builders work? how often do the stopped snowballers
+step? `=nowall`: no wall; `=idle`: no orders and no wall, to compare), `SNOWBALLZ_SNOW_TEST=1` (my workers sent to the snow mounds: my snow
+every 2 s, then a wall planned with it; `=2` also lists each worker),
+`SNOWBALLZ_THROW_LOG=1`, `SNOWBALLZ_SIEGE_LOG=1` (each
+change of an igloo's invasion: the penguins inside per team, the team in
+the lead, the takeover's progress; and how it ended).

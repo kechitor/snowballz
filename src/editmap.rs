@@ -10,7 +10,7 @@
 use crate::image::Image;
 use crate::ini::Ini;
 use crate::png;
-use crate::world::IGLOO_SIZE;
+use crate::world::{IGLOO_SIZE, SNOW_SIZE};
 use crate::zip::{self, Zip};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +20,8 @@ pub enum Res {
     Pinnacle,
     Fish,
     Crystal,
+    /// a snow mound's top left tile (it covers `SNOW_SIZE` x `SNOW_SIZE`)
+    Snow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,6 +213,7 @@ impl EditMap {
                             [0, 0, 255, 255] if m.g.ice[i] => Res::Pinnacle,
                             [0, 255, 255, 255] => Res::Fish,
                             [255, 0, 255, 255] => Res::Crystal,
+                            c if c == crate::world::SNOW_COLOR && !m.g.ice[i] => Res::Snow,
                             _ => Res::None,
                         };
                     }
@@ -269,13 +272,54 @@ impl EditMap {
     }
 
     /// Room for an igloo with its top left at (x, y): inside the map and
-    /// not touching another igloo.
+    /// not touching another igloo (or on a snow mound).
     pub fn igloo_fits(&self, x: i32, y: i32) -> bool {
         x >= 0
             && y >= 0
             && x + IGLOO_SIZE <= self.w
             && y + IGLOO_SIZE <= self.h
             && self.g.igloos.iter().all(|&(ix, iy)| (ix - x).abs() > IGLOO_SIZE || (iy - y).abs() > IGLOO_SIZE)
+            && (y..y + IGLOO_SIZE).all(|yy| (x..x + IGLOO_SIZE).all(|xx| self.mound_at(xx, yy).is_none()))
+    }
+
+    /// The snow mound covering tile (x, y): its top left tile's index.
+    pub fn mound_at(&self, x: i32, y: i32) -> Option<usize> {
+        for my in y - SNOW_SIZE + 1..=y {
+            for mx in x - SNOW_SIZE + 1..=x {
+                if let Some(i) = self.idx(mx, my) {
+                    if self.g.res[i] == Res::Snow {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Put a snow mound with its top left at (x, y): on snow, clear of
+    /// igloos, other mounds and things (which it replaces).
+    pub fn add_mound(&mut self, x: i32, y: i32) -> Result<(), String> {
+        for yy in y..y + SNOW_SIZE {
+            for xx in x..x + SNOW_SIZE {
+                let Some(i) = self.idx(xx, yy) else { return Err("No room for a snow mound there".into()) };
+                if self.igloo_at(xx, yy).is_some() || self.mound_at(xx, yy).is_some() {
+                    return Err("No room for a snow mound there".into());
+                }
+                if self.g.ice[i] {
+                    return Err("Snow mounds stand on snow (paint snow first)".into());
+                }
+            }
+        }
+        for yy in y..y + SNOW_SIZE {
+            for xx in x..x + SNOW_SIZE {
+                let i = self.idx(xx, yy).unwrap();
+                self.g.res[i] = Res::None;
+            }
+        }
+        self.g.powerups.retain(|&(_, px, py)| !(px >= x && py >= y && px < x + SNOW_SIZE && py < y + SNOW_SIZE));
+        let i = self.idx(x, y).unwrap();
+        self.g.res[i] = Res::Snow;
+        Ok(())
     }
 
     /// Put an igloo there (its tiles become snow without resources).
@@ -382,6 +426,7 @@ impl EditMap {
                         Res::Pinnacle => [0, 0, 255, 255],
                         Res::Fish => [0, 255, 255, 255],
                         Res::Crystal => [255, 0, 255, 255],
+                        Res::Snow => crate::world::SNOW_COLOR,
                     },
                 );
             }
@@ -614,6 +659,10 @@ mod tests {
         m.add_igloo(30, 30).unwrap();
         let i = m.idx(20, 5).unwrap();
         m.g.res[i] = Res::Crystal;
+        m.add_mound(20, 12).unwrap();
+        assert!(m.add_mound(21, 13).is_err()); // on the first one
+        assert!(m.add_mound(2, 2).is_err()); // on an igloo
+        assert_eq!(m.mound_at(22, 14), m.idx(20, 12));
         let (a, b) = (m.idx(10, 10).unwrap(), m.idx(11, 10).unwrap());
         m.g.ice[a] = true;
         m.g.height[b] = 200;
@@ -627,6 +676,7 @@ mod tests {
         let back = EditMap::open(&file).unwrap();
         assert_eq!(back.g.igloos, vec![(3, 3), (30, 30)]);
         assert_eq!(back.g.res[i], Res::Crystal);
+        assert_eq!(back.g.res[m.idx(20, 12).unwrap()], Res::Snow);
         assert!(back.g.ice[m.idx(10, 10).unwrap()]);
         assert_eq!(back.g.height[m.idx(11, 10).unwrap()], 200);
         assert_eq!(back.g.powerups, vec![(Power::Range, 20, 20)]);

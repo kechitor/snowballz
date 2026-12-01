@@ -123,7 +123,7 @@ fn draw_unit(w: &mut World, ui: usize, dt: f64) {
             w.draw_buffer.push(Rendered { key: (key.0, key.1 + 0.01, key.2), item });
         }
     }
-    if u.state == State::Frozen {
+    if u.state == State::Frozen && w.frozen_flags {
         // a little flag in its team's colour stuck in the snow beside the ice
         // (drawn right after the ice block, in front of it)
         let fk = (1, y + 32.0 + 0.01, -x);
@@ -169,7 +169,8 @@ fn sheet_name(w: &World, u: &Unit) -> Option<String> {
         State::Unloading => format!("unload{}", u.holding.unwrap_or(ResKind::Fish).name()),
         State::Throwing => "throwing".into(),
         State::GettingSnowball => "getting_snowball".into(),
-        State::Gathering if gathered(w, u) == Some(ResKind::Crystal) => "gatheringcrystal".into(),
+        // (snow is dug out with the crystal pick, like walls are built)
+        State::Gathering if matches!(gathered(w, u), Some(ResKind::Crystal | ResKind::Snow)) || wall_worked(w, u).is_some() => "gatheringcrystal".into(),
         State::Gathering => "gathering".into(),
         _ if u.kind == UnitKind::Worker && u.holding.is_some() => format!("walk{}", u.holding.unwrap().name()),
         _ => "walk".into(),
@@ -182,6 +183,15 @@ fn gathered(w: &World, u: &Unit) -> Option<ResKind> {
     let r = w.tiles[w.tile_index(u.x + dx, u.y + dy)?].resource?;
     Some(w.resources[r].kind)
 }
+
+/// The wall tile a penguin works on (the tile it faces), if it is one.
+fn wall_worked(w: &World, u: &Unit) -> Option<usize> {
+    let (dx, dy) = u.direction;
+    crate::wall::at(w, u.x + dx, u.y + dy)
+}
+
+/// How builders gather round a wall tile (like round crystal).
+const WALL_RING: (f64, f64, f64) = (24.0, 18.0, 24.0);
 
 /// How penguins gather round a resource.
 struct GatherRing {
@@ -204,6 +214,8 @@ fn gather_ring(kind: ResKind) -> Option<GatherRing> {
         // the penguins round it are)
         ResKind::Fish => Some(GatherRing { offset: (-1.0, 12.0), flat: true, centre: (17.7, 13.9), ring: (29.0, 27.0, 33.0), line: true }),
         ResKind::Crystal => Some(GatherRing { offset: (0.0, 0.0), flat: false, centre: (16.3, 21.0), ring: (30.0, 24.0, 30.0), line: false }),
+        // (the penguins gather round its edge tiles: see gather_spot)
+        ResKind::Snow => None,
         // anything new to gather: round the middle of its tile
         k if k.gatherable() => Some(GatherRing { offset: (0.0, 0.0), flat: false, centre: (16.0, 20.0), ring: (30.0, 24.0, 30.0), line: false }),
         _ => None,
@@ -228,9 +240,28 @@ fn gather_spot(w: &World, u: &Unit, x: f64, y: f64, feet: Option<(f64, f64)>) ->
     }
     let feet = feet?;
     let (dx, dy) = u.direction;
-    let r = &w.resources[w.tiles[w.tile_index(u.x + dx, u.y + dy)?].resource?];
-    let g = gather_ring(r.kind)?;
-    let centre = (r.x + g.offset.0 + g.centre.0, r.y + g.offset.1 + g.centre.1);
+    let ti = w.tile_index(u.x + dx, u.y + dy)?;
+    let (centre, ring, line) = match w.tiles[ti].resource {
+        // a snow mound: round the tile of it the penguin faces, like
+        // round a crystal (more of them fit round its edge)
+        Some(r) if w.resources[r].kind == ResKind::Snow => {
+            let (tx, ty) = (u.x + dx, u.y + dy);
+            let g = gather_ring(ResKind::Crystal)?;
+            (((tx * 32 + 16) as f64, (ty * 32 + 22) as f64 - w.elevation(tx, ty) * ELEV_MULT), g.ring, false)
+        }
+        Some(r) => {
+            let r = &w.resources[r];
+            let g = gather_ring(r.kind)?;
+            ((r.x + g.offset.0 + g.centre.0, r.y + g.offset.1 + g.centre.1), g.ring, g.line)
+        }
+        // building a wall: round the middle of its tile's ground
+        None => {
+            let (tx, ty) = (u.x + dx, u.y + dy);
+            wall_worked(w, u)?;
+            (((tx * 32 + 16) as f64, (ty * 32 + 22) as f64 - w.elevation(tx, ty) * ELEV_MULT), WALL_RING, false)
+        }
+    };
+    let g = GatherRing { offset: (0.0, 0.0), flat: false, centre: (0.0, 0.0), ring, line };
     let n = ((dx * dx + dy * dy) as f64).sqrt();
     let ry = if dy > 0 { g.ring.1 } else { g.ring.2 };
     let (sx, sy) = (centre.0 - dx as f64 / n * g.ring.0 - (x + feet.0), centre.1 - dy as f64 / n * ry - (y + feet.1));
@@ -240,19 +271,58 @@ fn gather_spot(w: &World, u: &Unit, x: f64, y: f64, feet: Option<(f64, f64)>) ->
     Some(GatherSpot { aim: (sx * m, sy * m), centre, line: g.line })
 }
 
+/// An invaded igloo's takeover (%, in the colour of the team in the
+/// lead: rising or falling) and, below it, how many
+/// penguins of each team are inside - the defenders first, then the
+/// invaders - and the lead of the leading invaders over the defenders.
+fn draw_siege(w: &World, bi: usize, x: f64, y: f64) {
+    let b = &w.buildings[bi];
+    let pct = siege_progress(b, w.now()) as f64 * 100.0 / TAKEOVER_TIME as f64;
+    let lc = w.glcolor(b.player_taking_over);
+    let trend = if b.siege_rising { "rising" } else { "falling" };
+    let (px, py) = (gfx::world_to_screen_x(x), gfx::world_to_screen_y(y));
+    let f = &w.stat_font;
+    let shadow = [0.0, 0.0, 0.0, 0.8];
+    let text = |px: i32, py: i32, t: &str, c: [f32; 3]| {
+        f.draw_screen(px + 1, py + 1, t, shadow);
+        f.draw_screen(px, py, t, [c[0], c[1], c[2], 1.0]);
+        px + f.size_of(t).0
+    };
+    text(px, py, &format!("Takeover {:.0}%, {}", pct.floor(), trend), lc);
+    // defenders, invaders, and the leaders' lead
+    let py = py + f.size_of("0").1;
+    let white = [1.0, 1.0, 1.0];
+    let mut cx = px;
+    let defenders = b.siege_counts.first().filter(|&&(p, _)| Some(p) == b.player).map(|&(_, n)| n);
+    let invaders = if defenders.is_some() { &b.siege_counts[1..] } else { &b.siege_counts[..] };
+    cx = text(cx, py, &defenders.unwrap_or(0).to_string(), w.glcolor(b.player));
+    cx = text(cx, py, " vs ", white);
+    for (i, &(p, n)) in invaders.iter().enumerate() {
+        if i > 0 {
+            cx = text(cx, py, " / ", white);
+        }
+        cx = text(cx, py, &n.to_string(), w.glcolor(Some(p)));
+    }
+    if let Some(&(_, lead)) = invaders.first() {
+        let d = lead as i32 - defenders.unwrap_or(0) as i32;
+        text(cx, py, &format!("  ({:+})", d), lc);
+    }
+}
+
 fn draw_building(w: &mut World, bi: usize) {
     let b = &w.buildings[bi];
     let x = (b.x * 32) as f64;
     let y = (b.y * 32) as f64 - w.tiles[b.tile].elevation * ELEV_MULT;
     w.draw_buffer.push(Rendered::tex(w.tex.igloo, x, y, 3, [1.0; 4]));
+    if b.jeopardy {
+        draw_siege(w, bi, x, y);
+    }
+    let b = &w.buildings[bi];
     let Some(owner) = b.player else { return };
     let marker_y = y + ((IGLOO_SIZE - 1) * 32) as f64;
     let mx = x + (IGLOO_SIZE * 32 - 32) as f64;
     if b.jeopardy {
         w.draw_buffer.push(Rendered::tex(w.tex.jeopardy_marker, mx, marker_y, 4, [1.0; 4]));
-        let left = (b.jeopardy_count as i64 + TAKEOVER_TIME as i64 - w.now() as i64).div_euclid(1000);
-        let c = w.glcolor(b.player_taking_over);
-        w.stat_font.render(x, y, &format!("Takeover: {}", left), [c[0], c[1], c[2], 1.0]);
     } else {
         let c = w.glcolor(Some(owner));
         w.draw_buffer.push(Rendered::tex(w.tex.marker, mx, marker_y, 4, [c[0], c[1], c[2], 1.0]));
@@ -265,6 +335,9 @@ fn draw_building(w: &mut World, bi: usize) {
         if b.storage[1] != 0 {
             s.push(format!("crystal: {}", b.storage[1]));
         }
+        if b.storage[2] != 0 {
+            s.push(format!("snow: {}", b.storage[2]));
+        }
         w.stat_font.render(x, marker_y + 25.0, &s.join("  "), [0.0, 0.0, 0.0, 1.0]);
     }
 }
@@ -276,7 +349,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     let (vw, vh) = (w.view.scale_w() as f64, w.view.scale_h() as f64);
 
     // the time of day: half a day takes 2 minutes; resources come back at
-    // midnight, frozen penguins thaw at noon
+    // midnight, frozen penguins thaw at noon (or after a minute)
     // (only the server changes the world; clients hear about it)
     if now as f64 > s.last_time_tick as f64 + TIME_TICK_MS {
         s.last_time_tick = now;
@@ -285,6 +358,10 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
             s.time = 0;
             if w.is_server() {
                 for r in 0..w.resources.len() {
+                    // (snow mounds never run out)
+                    if w.resources[r].kind == ResKind::Snow {
+                        continue;
+                    }
                     let q = w.rng.randint(5, 10);
                     w.set_quantity(r, q);
                 }
@@ -439,6 +516,11 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     if let (Some((x, y)), Some((x2, y2))) = (w.select_box_start, w.select_box_end) {
         gfx::fill_rect(x, y, x2 - x, y2 - y, Some([0.0, 0.3, 0.3, 0.3]));
     }
+    // the box round wall tiles (ice, taking down)
+    if let Some((x, y, bw, bh)) = crate::wall::drag_box(w) {
+        let c = if w.wall_mode == Some(crate::wall::WallMode::Ice) { [0.45, 0.8, 1.0, 0.22] } else { [1.0, 0.45, 0.3, 0.22] };
+        gfx::fill_rect(x, y, bw, bh, Some(c));
+    }
 
     let mut darkness = ((s.time - 44).abs() * 2 - 20).max(0) as f32 / 255.0;
     darkness = darkness.min(1.0);
@@ -450,14 +532,6 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     if settings::get_option("daynight") == "1" {
         gfx::fill_rect(0.0, 0.0, sw, sh, Some([0.0, 0.0, 0.0, darkness]));
     }
-    if w.chat.chatting {
-        gfx::fill_rect(0.0, 0.0, sw, 60.0, Some([0.0, 0.0, 0.0, 0.7]));
-        if !w.chat.help.is_empty() {
-            w.chat_font.render(10.0, 30.0, &w.chat.help, [0.65, 0.65, 0.65, 1.0]);
-        }
-        w.chat_font.render(10.0, 0.0, &format!("{}_", w.chat.msg), [1.0; 4]);
-    }
-    draw_messages(w);
     hud::draw_resources(w);
     hud::draw_panel(w);
     s.minimap.draw(w);
@@ -471,6 +545,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     crate::hud::draw_alert(w);
     crate::hud::draw_crystal_race(w);
     crate::hud::draw_alliances(w);
+    crate::hud::draw_chat(w);
     draw_countdown(s, w);
     if w.spectating {
         // a banner at the bottom
@@ -497,44 +572,6 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     gfx::present();
 }
 
-/// Chat and notices (bottom left; old ones fade out).
-pub fn draw_messages(w: &mut World) {
-    let now = w.now();
-    let lh = w.chat_font.size as f64 / 0.63;
-    // (under what you have and the alert, top left)
-    let mut y = lh + 124.0;
-    let mut remove_first = false;
-    let mut first = false;
-    let vh = w.view.h as f64;
-    let font = w.chat_font;
-    for m in w.messages.iter_mut() {
-        let h = lh * m.num_lines as f64;
-        let mut timep = now.wrapping_sub(m.time) as f64;
-        m.animate();
-        let mut alpha = m.alpha;
-        if first && !m.force_close {
-            m.time = now;
-        } else if timep > 4000.0 || m.force_close {
-            if m.force_close && timep < 4000.0 {
-                m.time = now.wrapping_sub(4000);
-                timep = 4000.0;
-            }
-            alpha = 1.0 - (timep - 4000.0) / 1000.0;
-            y -= h - alpha * h;
-        }
-        let alpha = alpha.clamp(0.0, 1.0);
-        first = true;
-        font.render(hud::MARGIN + 4.0, vh - y, &m.msg, [m.color[0], m.color[1], m.color[2], alpha as f32]);
-        if alpha == 0.0 {
-            remove_first = true;
-        }
-        y += h;
-    }
-    if remove_first && !w.messages.is_empty() {
-        w.messages.remove(0);
-    }
-}
-
 /// How long a hit penguin flashes blue (ms).
 const HIT_FLASH_MS: u32 = 160;
 
@@ -554,12 +591,13 @@ pub fn ms_until_noon(s: &Session, now: u32) -> u32 {
 }
 
 /// When this frozen penguin thaws, in milliseconds from now: next to its
-/// own igloo after `THAW_AT_IGLOO_MS`, anywhere at noon.
+/// own igloo after `THAW_AT_IGLOO_MS`, anywhere after `THAW_MS` (or at
+/// noon, if that comes first).
 pub fn thaw_in(s: &Session, w: &World, ui: usize, now: u32) -> u32 {
-    let noon = ms_until_noon(s, now);
     let u = &w.units[ui];
+    let since = u.frozen_since.unwrap_or(now);
+    let noon = ms_until_noon(s, now).min(unit::THAW_MS.saturating_sub(now.wrapping_sub(since)));
     if unit::near_own_igloo(w, ui, 3) {
-        let since = u.frozen_since.unwrap_or(now);
         let igloo = unit::THAW_AT_IGLOO_MS.saturating_sub(now.wrapping_sub(since));
         // (the brain looks every few hundred milliseconds)
         return igloo.min(noon);

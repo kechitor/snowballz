@@ -27,17 +27,15 @@ pub fn selected_counts(w: &World) -> (usize, usize) {
 /// The strip's height (the alert goes under it).
 const STRIP_H: f64 = 44.0;
 
-/// Top left: my fish, crystal and penguins.
+/// Top left: my fish, crystal, snow and penguins.
 pub fn draw_resources(w: &World) {
     let Some(me) = w.me else { return };
-    if w.chat.chatting {
-        return;
-    }
     let mine = |kind: ResKind| -> i32 { (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(me)).map(|b| w.num_storage(b, kind)).sum() };
     let penguins = (0..w.units.len()).filter(|&u| w.igloo_player(u) == Some(me)).count();
     let items = [
         (Icon::Fish, mine(ResKind::Fish).to_string(), "fish", glass::ICE),
         (Icon::Crystal, mine(ResKind::Crystal).to_string(), "crystal", glass::GOLD),
+        (Icon::Snow, mine(ResKind::Snow).to_string(), "snow", glass::TEXT),
         (Icon::Penguin, penguins.to_string(), "penguins", glass::TEXT),
     ];
     let (big, small) = (w.chat_font, w.stat_font);
@@ -76,7 +74,9 @@ pub enum PanelClick {
     Disband,
     SnowWall,
     IceWall,
+    TakeDown,
     SwitchClass,
+    Formation,
     Nothing,
 }
 
@@ -116,8 +116,12 @@ fn bar(w: &World) -> Option<Bar> {
     x = divider_x + 15.0;
     let mut actions = vec![(x, ACTION_W, PanelClick::Disband)];
     x += ACTION_W + 8.0;
+    if snowballers > 0 {
+        actions.push((x, ACTION_W, PanelClick::Formation));
+        x += ACTION_W + 8.0;
+    }
     if workers > 0 {
-        for a in [PanelClick::SnowWall, PanelClick::IceWall] {
+        for a in [PanelClick::SnowWall, PanelClick::IceWall, PanelClick::TakeDown] {
             actions.push((x, ACTION_W, a));
             x += ACTION_W + 8.0;
         }
@@ -135,9 +139,11 @@ fn bar(w: &World) -> Option<Bar> {
 fn action_text(a: PanelClick) -> (&'static str, &'static str, String) {
     match a {
         PanelClick::Disband => ("O", "Stop", String::new()),
-        PanelClick::SnowWall => ("B", "Snow wall", "free".into()),
-        PanelClick::IceWall => ("U", "Ice wall", format!("{} crystal", crate::wall::ICE_CRYSTAL)),
+        PanelClick::SnowWall => ("B", "Snow wall", format!("{} snow / tile", crate::wall::SNOW_PER_TILE)),
+        PanelClick::IceWall => ("U", "Ice wall", format!("1 crystal / {}", crate::wall::ICE_TILES)),
+        PanelClick::TakeDown => ("T", "Take down", "wall tiles".into()),
         PanelClick::SwitchClass => ("X", "Change class", format!("{} fish each", crate::unit::SWITCH_FISH)),
+        PanelClick::Formation => ("F", "Formation", String::new()),
         _ => ("", "", String::new()),
     }
 }
@@ -192,7 +198,10 @@ pub fn draw_panel(w: &World) {
     // what they can do
     for &(ax, aw, a) in &b.actions {
         let x = b.x + ax;
-        let lit = matches!((a, w.wall_mode), (PanelClick::SnowWall, Some(crate::wall::WallMode::Build)) | (PanelClick::IceWall, Some(crate::wall::WallMode::Ice)));
+        let lit = matches!(
+            (a, w.wall_mode),
+            (PanelClick::SnowWall, Some(crate::wall::WallMode::Build)) | (PanelClick::IceWall, Some(crate::wall::WallMode::Ice)) | (PanelClick::TakeDown, Some(crate::wall::WallMode::Dismantle))
+        ) || (a == PanelClick::Formation && crate::formation::selected_on(w));
         let hover = glass::hit(mouse, x, top, aw, TILE_H);
         if a == PanelClick::SwitchClass {
             glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 0.79, 0.3, if hover { 0.24 } else { 0.14 }]);
@@ -203,7 +212,10 @@ pub fn draw_panel(w: &World) {
                 glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 1.0, 1.0, 0.07]);
             }
         }
-        let (key, label, sub) = action_text(a);
+        let (key, label, mut sub) = action_text(a);
+        if a == PanelClick::Formation {
+            sub = if lit { "on".into() } else { "off".into() };
+        }
         let kw = glass::text_w(w.stat_font, key) + 12.0;
         glass::keycap(w.stat_font, x + (aw - kw.max(22.0)) / 2.0, top + 10.0, key);
         let lc = if a == PanelClick::SwitchClass { [1.0, 0.91, 0.68, 1.0] } else { glass::TEXT };
@@ -216,17 +228,21 @@ pub fn draw_panel(w: &World) {
     }
 }
 
-/// Planning a wall: what to do (top middle, under the power-up countdown).
+/// Planning walls: what to do (top middle, under the power-up countdown).
 pub fn draw_wall_mode(w: &World) {
     use crate::wall::*;
     let Some(mode) = w.wall_mode else { return };
-    let text = match mode {
-        WallMode::Build => format!("Snow wall: click to place an {}-tile section (free, {} s of work; more workers build faster)", SECTION_TILES, BUILD_MS / 1000),
-        WallMode::Ice => format!("Ice wall: click a section of your snow wall ({} crystal, {} s of work)", ICE_CRYSTAL, UPGRADE_MS / 1000),
+    let fixed = w.wall_drag.is_some_and(|d| d.fixed);
+    let text = match (mode, fixed) {
+        (WallMode::Build, false) => format!("Snow wall: drag to draw it ({} snow and {} s of work a tile; more workers build faster)", SNOW_PER_TILE, BUILD_MS / 1000),
+        (WallMode::Build, true) => "Click the side the wall's front should face: snowballs from behind fly over it, from the front they hit it".to_string(),
+        (WallMode::Ice, _) => format!("Ice wall: drag over finished snow wall (1 crystal for every {} tiles, {} s of work a tile)", ICE_TILES, UPGRADE_MS / 1000),
+        (WallMode::Dismantle, _) => format!("Take down: drag over wall tiles ({} s of work a tile from behind, {} times that from the front)", DISMANTLE_MS / 1000, FRONT_FACTOR),
     };
-    let sub = match mode {
-        WallMode::Build => "R / mouse wheel: rotate   Shift: keep placing   Right click your wall: take it down   Right click / Esc: stop",
-        WallMode::Ice => "Shift: keep going   Right click / Esc: stop",
+    let sub = match (mode, fixed) {
+        (WallMode::Build, false) => "Shift: keep placing   Right click / Esc: stop",
+        (WallMode::Build, true) => "Right click / Esc: draw it again",
+        _ => "Click: one tile   Shift: keep going   Right click / Esc: stop",
     };
     let vw = w.view.w as f64;
     let font = w.stat_font;
@@ -235,7 +251,7 @@ pub fn draw_wall_mode(w: &World) {
     let bh = th * 2.0 + 26.0;
     let (x, top) = ((vw - bw) / 2.0, MARGIN + 44.0 + 10.0);
     glass::panel(x, top, bw, bh);
-    glass::text(font, (vw - tw) / 2.0, top + 10.0, &text, glass::TEXT);
+    glass::text(font, (vw - tw) / 2.0, top + 10.0, &text, if fixed { glass::GOLD } else { glass::TEXT });
     glass::text(font, (vw - sw) / 2.0, top + 14.0 + th, sub, glass::DIM);
 }
 
@@ -318,6 +334,7 @@ impl Minimap {
                     ResKind::IcePinnacle => [120.0, 150.0, 200.0],
                     ResKind::Fish => [60.0, 100.0, 210.0],
                     ResKind::Crystal => [120.0, 230.0, 250.0],
+                    ResKind::Snow => [255.0, 255.0, 255.0],
                 };
             }
             let i = ((t.y as usize) * mw + t.x as usize) * 4;
@@ -484,33 +501,40 @@ pub fn draw_squads(w: &World) {
 
 // --- crystal race -----------------------------------------------------
 
-/// On "gather N crystal" maps: every player's crystal, top right (allies
-/// together: they need the amount times their number).
+/// On "gather N crystal" maps: every player's crystal, top right, with the
+/// players they made an alliance with (together they need the amount
+/// times their number; the same group only once).
 pub fn draw_crystal_race(w: &World) {
     if w.config.get("victory", "resource_type") != Some("crystal") {
         return;
     }
     let Some(target) = w.config.get_int("victory", "amount") else { return };
-    // one row per team (a player alone is a team of one)
-    let mut seen: Vec<Pid> = Vec::new();
+    // one row per player and their allies (a player alone: on their own)
+    let sorted = |mut v: Vec<Pid>| {
+        v.sort_unstable();
+        v
+    };
+    let my_key = w.me.map(|m| sorted(crate::alliance::side_of(w, m)));
+    let mut seen: Vec<Vec<Pid>> = Vec::new();
     let mut rows: Vec<(String, Vec<[f32; 3]>, i32, i32, bool, bool)> = Vec::new();
     for p in w.players.values() {
-        if seen.contains(&p.id) {
+        let team = crate::alliance::side_of(w, p.id);
+        let key = sorted(team.clone());
+        if seen.contains(&key) {
             continue;
         }
-        let team = crate::alliance::team_of(w, p.id);
-        seen.extend(team.iter().copied());
+        let me = my_key.as_ref() == Some(&key);
+        seen.push(key);
         let names: Vec<String> = team.iter().map(|&q| w.player_name(q)).collect();
         let colors: Vec<[f32; 3]> = team.iter().filter_map(|q| w.players.get(q)).map(|q| q.glcolor).collect();
         let crystal: i32 = w.buildings.iter().filter(|b| b.player.is_some_and(|o| team.contains(&o))).map(|b| b.storage[1]).sum();
         let alive = team.iter().any(|&q| crate::alliance::alive(w, q));
-        let me = w.me.is_some_and(|m| team.contains(&m));
         rows.push((names.join(" + "), colors, crystal, target as i32 * team.len() as i32, me, alive));
     }
     if rows.is_empty() {
         return;
     }
-    // closest to winning first; teams without igloos last
+    // closest to winning first; groups without igloos last
     rows.sort_by(|a, b| b.5.cmp(&a.5).then((b.2 as f64 / b.3 as f64).total_cmp(&(a.2 as f64 / a.3 as f64))).then(a.0.cmp(&b.0)));
     let (big, font) = (w.chat_font, w.stat_font);
     let sw = w.view.w as f64;
@@ -564,6 +588,9 @@ pub enum AllyAction {
     Offer(Pid),
     Accept(Pid),
     Reject(Pid),
+    /// break my alliance (a click on an ally's "Break alliance"; the
+    /// second click, while it says "Sure? Click again", does it)
+    Break(Pid),
     /// (the host) a computer player's level: the next one
     Level(Pid),
     /// the "P: players & alliances" button
@@ -591,7 +618,7 @@ impl Button {
     fn draw(&self, w: &World) {
         let (fill, edge) = match (self.on, self.action) {
             (false, _) => ([1.0, 1.0, 1.0, 0.05], [0.63, 0.8, 1.0, 0.15]),
-            (_, AllyAction::Reject(_)) => ([0.75, 0.2, 0.2, 0.55], [1.0, 0.55, 0.5, 0.8]),
+            (_, AllyAction::Reject(_) | AllyAction::Break(_)) => ([0.75, 0.2, 0.2, 0.55], [1.0, 0.55, 0.5, 0.8]),
             (_, AllyAction::Accept(_)) => ([0.2, 0.62, 0.35, 0.55], [0.5, 1.0, 0.65, 0.8]),
             _ => ([0.18, 0.48, 0.88, 0.45], [0.5, 0.82, 1.0, 0.9]),
         };
@@ -602,6 +629,9 @@ impl Button {
         glass::text(w.stat_font, self.x + (self.w - tw) / 2.0, self.y + (self.h - th) / 2.0, &self.label, c);
     }
 }
+
+/// How long "Break alliance" waits for the second click (ms, real time).
+pub const BREAK_CONFIRM_MS: u32 = 4000;
 
 const ROW_H: f64 = 34.0;
 const PANEL_W: f64 = 580.0;
@@ -658,7 +688,11 @@ fn ally_buttons(w: &World) -> Vec<Button> {
             let l = w.players[&p].ai_level;
             out.push(Button { x: PANEL_X + LEVEL_X, y: by, w: LEVEL_W, h: ROW_H - 8.0, label: format!("AI: {}", l.label()), action: AllyAction::Level(p), on: true });
         }
-        if !crate::alliance::alive(w, p) || crate::alliance::allied(w, Some(me), Some(p)) {
+        if crate::alliance::alive(w, p) && crate::alliance::allied(w, Some(me), Some(p)) && crate::alliance::alive(w, me) {
+            let sure = w.break_confirm.is_some_and(|(q, at)| q == p && crate::sdl::ticks().wrapping_sub(at) < BREAK_CONFIRM_MS);
+            let label = if sure { "Sure? Click again" } else { "Break alliance" };
+            out.push(Button { x: bx, y: by, w: 182.0, h: ROW_H - 8.0, label: label.into(), action: AllyAction::Break(p), on: true });
+        } else if !crate::alliance::alive(w, p) || crate::alliance::allied(w, Some(me), Some(p)) {
             // (status text only)
         } else if w.offers.iter().any(|o| o.0 == p && o.1 == me) {
             out.push(Button { x: bx, y: by, w: 88.0, h: ROW_H - 8.0, label: "Accept".into(), action: AllyAction::Accept(p), on: true });
@@ -675,9 +709,7 @@ fn ally_buttons(w: &World) -> Vec<Button> {
 /// The "P: players & alliances" button (x, top, width, height) and its
 /// text, above the squad buttons.
 fn hint_rect(w: &World) -> Option<(f64, f64, f64, f64, &'static str)> {
-    if w.chat.chatting || w.me.is_none() {
-        return None;
-    }
+    w.me?;
     let text = if w.diplomacy_open { "Close players and alliances" } else { "Players and alliances" };
     let h = 36.0;
     let width = 8.0 + 22.0 + 8.0 + glass::text_w(w.stat_font, text) + 12.0;
@@ -748,7 +780,15 @@ pub fn draw_alliances(w: &World) {
             let status = if !alive {
                 Some(("out of the game".to_string(), [0.6, 0.6, 0.65, 1.0]))
             } else if crate::alliance::allied(w, Some(me), Some(p)) {
-                Some(("Allied".to_string(), [0.5, 1.0, 0.6, 1.0]))
+                // (the "Break alliance" button sits there; the name says it)
+                if !crate::alliance::alive(w, me) {
+                    Some(("Allied".to_string(), [0.5, 1.0, 0.6, 1.0]))
+                } else {
+                    let t = "Allied";
+                    let nx = PANEL_X + 38.0 + glass::text_w(font, &pl.name) + 10.0;
+                    glass::text(w.stat_font, nx, mid - glass::text_h(w.stat_font, t) / 2.0, t, [0.5, 1.0, 0.6, a]);
+                    None
+                }
             } else if let Some(o) = w.offers.iter().find(|o| o.0 == me && o.1 == p) {
                 let left = crate::alliance::OFFER_MS.saturating_sub(now.wrapping_sub(o.2)).div_ceil(1000);
                 Some((format!("offer sent ({}s)", left), [1.0, 0.85, 0.5, 1.0]))
@@ -764,6 +804,30 @@ pub fn draw_alliances(w: &World) {
     for b in ally_buttons(w) {
         b.draw(w);
     }
+}
+
+// --- chat ---------------------------------------------------------------
+
+/// The chat (bottom left, above the squads and the players button; above
+/// the command bar when that reaches over).
+pub fn draw_chat(w: &mut World) {
+    let (vw, vh) = (w.view.w as f64, w.view.h as f64);
+    let width = (vw * 0.36).clamp(320.0, 560.0).min(vw - 2.0 * MARGIN);
+    let mut bottom = match hint_rect(w) {
+        Some((_, top, ..)) => top - 8.0,
+        None if !squad_buttons(w).is_empty() => vh - SQUAD_MARGIN - SQUAD_H - 8.0,
+        None => vh - MARGIN,
+    };
+    if let Some(b) = bar(w) {
+        if b.x < MARGIN + width + 8.0 {
+            bottom = bottom.min(b.top - 8.0);
+        }
+    }
+    // (not up over what you have and the alert)
+    let max_h = (bottom - (ALERT_TOP + ALERT_H + 8.0)).clamp(120.0, vh * 0.45);
+    let now = w.now();
+    let (font, small) = (w.chat_font, w.stat_font);
+    crate::chat::draw(&mut w.chat, &w.messages, font, small, MARGIN, bottom, width, max_h, now, false);
 }
 
 // --- alerts -------------------------------------------------------------

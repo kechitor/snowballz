@@ -131,7 +131,7 @@ pub fn set_level(w: &mut World, pid: Pid, level: AiLevel) {
 }
 
 fn level_message(pid: Pid, level: AiLevel) -> crate::net::Msg {
-    crate::net::Msg::ChatMessage { msg: format!("{}{} {}", LEVEL_PREFIX, pid, level.index()), from_id: crate::plugins::TIMER_FROM, to_id: 0xffff }
+    crate::net::Msg::Control { text: format!("{}{} {}", LEVEL_PREFIX, pid, level.index()) }
 }
 
 /// Host: every computer player's level, to a player who joined.
@@ -308,6 +308,17 @@ fn revengeful_attack_region(w: &World, ai: &mut Ai, ri: usize) -> i32 {
     }
 }
 
+/// A former ally `by` broke the alliance with this computer player: it
+/// says so, and won't take them back (spite).
+pub fn betrayed(w: &mut World, pid: Pid, by: Pid) {
+    let name = w.player_name(by);
+    if let Some(pl) = w.players.get_mut(&pid) {
+        *pl.ai.spite.entry(name.clone()).or_insert(0) += 3;
+        pl.ai.grudges.insert(by);
+    }
+    w.player_send_msg(pid, &format!(">{} Traitor! You'll pay for this!", name));
+}
+
 fn attacked_by(w: &mut World, ai: &mut Ai, enemy: Option<Pid>) {
     let Some(enemy) = enemy else { return };
     let name = w.player_name(enemy);
@@ -380,10 +391,15 @@ fn attack(w: &mut World, ai: &mut Ai, ri: usize) {
     }
 }
 
-/// Could this player and `other`'s team join without leaving nobody to
-/// fight (an AI doesn't make an alliance that ends the game at once)?
+/// Could this player ally with `other` without leaving nobody to fight
+/// (an AI doesn't make an alliance that ends the game at once, nor one
+/// that makes its side too big)?
 fn team_ok(w: &World, pid: Pid, other: Pid) -> bool {
-    let size = alliance::team_of(w, pid).len() + alliance::team_of(w, other).len();
+    let mut side: Vec<Pid> = alliance::side_of(w, pid);
+    side.extend(alliance::side_of(w, other));
+    side.sort_unstable();
+    side.dedup();
+    let size = side.len();
     let alive = w.players.keys().filter(|&&p| alliance::alive(w, p)).count();
     size < alive && size <= (alive / 2).max(2)
 }
@@ -466,7 +482,7 @@ pub fn run(w: &mut World, pid: Pid) {
     }
     diplomacy(w, &mut ai);
     // allies are left alone
-    let allies: Vec<Pid> = alliance::team_of(w, pid).into_iter().filter(|&p| p != pid).collect();
+    let allies: Vec<Pid> = alliance::allies_of(w, pid);
     ai.warring.retain(|p| !allies.contains(p));
     ai.grudges.retain(|p| !allies.contains(p));
     let recall: Vec<usize> = ai
@@ -841,24 +857,62 @@ fn switch_classes(w: &mut World, ai: &mut Ai, level: AiLevel) {
     }
 }
 
-/// A wall section between home and the nearest enemy (Normal: one, Hard:
-/// up to three, and ice when there is crystal to spare).
+/// Workers at the snow mounds while walls are to be built and there isn't
+/// snow for two pieces (Normal: one, Hard: two); back to their usual
+/// gathering once there is snow for four, or no more walls are wanted.
+fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool) {
+    let pid = ai.pid;
+    let have = crate::wall::snow_tiles(w, pid);
+    let diggers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].going_for == Some(ResKind::Snow)).collect();
+    if !want_walls || have >= 4 * crate::wall::PIECE_TILES {
+        let usual = w.ai_cfg.gather.unwrap_or(ResKind::Fish);
+        for u in diggers {
+            w.units[u].going_for = Some(usual);
+            w.units[u].target_resource = None;
+        }
+        return;
+    }
+    let max = if level == AiLevel::Hard { 2 } else { 1 };
+    if have >= 2 * crate::wall::PIECE_TILES || diggers.len() >= max || !w.resources.iter().any(|r| r.kind == ResKind::Snow) {
+        return;
+    }
+    let free = ai.workers.iter().copied().find(|&u| {
+        let un = &w.units[u];
+        un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+    });
+    if let Some(u) = free {
+        let un = &mut w.units[u];
+        un.going_for = Some(ResKind::Snow);
+        un.target_resource = None;
+        if un.state == State::Gathering {
+            un.state = State::Stray;
+            un.gathering_from = None;
+        }
+    }
+}
+
+/// A wall piece between home and the nearest enemy, its front facing them
+/// (Normal: one, Hard: up to three, and ice when there is crystal to
+/// spare).
 fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
     let now = w.now();
     let pid = ai.pid;
     let max = if level == AiLevel::Hard { 3 } else { 1 };
-    // (Hard: ice on its finished sections, when not racing for crystal)
+    // (Hard: ice on the walls it built, when not racing for crystal)
     if level == AiLevel::Hard && w.ai_cfg.gather != Some(ResKind::Crystal) && crate::wall::crystal_of(w, pid) >= 2 {
-        let mine: Vec<(i32, i32)> = w.walls.iter().filter(|s| s.alive && s.owner == Some(pid) && s.built() && !s.ice && s.upgrade.is_none()).map(|s| (s.x, s.y)).collect();
-        if let Some(&t) = mine.first() {
-            let walls = crate::wall::upgradable(w, Some(pid), &[t]);
-            let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none()).take(2).collect();
-            if !walls.is_empty() && !workers.is_empty() {
-                crate::wall::upgrade(w, Some(pid), &walls, &workers);
-            }
+        let mine: Vec<usize> = (0..w.walls.len()).filter(|&i| w.walls[i].builder == Some(pid)).collect();
+        let walls: Vec<usize> = crate::wall::upgradable(w, &mine).into_iter().take(crate::wall::ICE_TILES).collect();
+        let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none()).take(2).collect();
+        if !walls.is_empty() && !workers.is_empty() {
+            crate::wall::upgrade(w, Some(pid), &walls, &workers);
         }
     }
+    snow_diggers(w, ai, level, ai.walls_planned < max);
     if ai.walls_planned >= max || (now.wrapping_sub(ai.next_wall) as i32) < 0 || ai.mode == Mode::Attack {
+        return;
+    }
+    // (no snow for a piece yet: the diggers are on it)
+    if crate::wall::snow_tiles(w, pid) < crate::wall::PIECE_TILES {
         return;
     }
     // (not in the first minute)
@@ -902,9 +956,9 @@ fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
             let c = (door.0 + dir.0 * dist + perp.0 * side, door.1 + dir.1 * dist + perp.1 * side);
             let tiles = crate::wall::piece_tiles(c, rot);
             // (not right next to a wall of its own: a new side)
-            let near_own = w.walls.iter().any(|s| s.alive && s.owner == Some(pid) && (s.x - c.0).abs().max((s.y - c.1).abs()) <= 4);
+            let near_own = w.walls.iter().any(|s| s.alive && s.builder == Some(pid) && (s.x - c.0).abs().max((s.y - c.1).abs()) <= 4);
             if !near_own && tiles.iter().all(|&(x, y)| crate::wall::can_place(w, x, y)) {
-                let n = crate::wall::plan(w, Some(pid), tiles[0], tiles[tiles.len() - 1], &workers);
+                let n = crate::wall::plan(w, Some(pid), tiles[0], tiles[tiles.len() - 1], dir, &workers);
                 if n > 0 {
                     ai.walls_planned += 1;
                     ai.next_wall = now.wrapping_add(if level == AiLevel::Hard { 45_000 } else { 90_000 });

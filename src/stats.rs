@@ -2,11 +2,10 @@
 //!
 //! The host counts (penguins frozen, snowballs thrown and hits, loads
 //! gathered, igloos taken, walls built, power-ups picked up) and sends them
-//! to everybody just before it announces the winner, in a hidden "chat
-//! message" (see `plugins::TIMER_FROM`).
+//! to everybody just before it announces the winner, in a control message
+//! (`net::Msg::Control`).
 
 use crate::net::Msg;
-use crate::plugins::TIMER_FROM;
 use crate::world::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,7 +69,7 @@ pub fn broadcast(w: &mut World) {
         let v: Vec<String> = s.to_list().iter().map(|n| n.to_string()).collect();
         parts.push(format!("{}:{}", p, v.join(",")));
     }
-    let m = Msg::ChatMessage { msg: format!("{}{}", PREFIX, parts.join(" ")), from_id: TIMER_FROM, to_id: 0xffff };
+    let m = Msg::Control { text: format!("{}{}", PREFIX, parts.join(" ")) };
     w.send(m);
 }
 

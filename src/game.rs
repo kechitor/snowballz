@@ -1,24 +1,42 @@
 //! A game session (the Main / ServerMain / ClientMain classes of
-//! snowballz.py): loading, the online lobby, the game loop, the network
-//! handlers and the winner / loser screen.
+//! snowballz.py): a single player match, or an online session - the lobby
+//! (lobby.rs) and the matches played from it - with the network handlers
+//! and the winner / loser screen.
+//!
+//! Online, the connections live as long as the lobby: when a match ends,
+//! everybody goes back to the lobby, and the host can pick a map and start
+//! the next one.  A match starts like this:
+//!
+//! 1. The host sends `MatchLoad`, loads the map and gives everybody in the
+//!    lobby an igloo.
+//! 2. Each player loads the map and says `ClientFinishedLoading`; the host
+//!    answers with the whole match as it stands (`send_match_state`).
+//! 3. Once everybody has loaded (or the host doesn't wait any longer) the
+//!    host adds the computer players and sends `GameStart`.
+//!
+//! A player who joins the lobby while a match runs (or comes back to it)
+//! goes through 2 and is straight in, taking over a computer player's
+//! igloo - their own one if they had left it.
 
 use crate::ai;
 use crate::audio;
 use crate::backgrounds;
+use crate::chat::{self, Chat, Message};
 use crate::clock::{self, Clock};
 use crate::crashlog;
 use crate::ctrl;
 use crate::display;
 use crate::gfx::{self, Font, Tex};
 use crate::hud::Minimap;
-use crate::menu::GameType;
+use crate::menu::{GameType, MapInfo};
 use crate::net::{self, ConnId, Event as NetEvent, Msg, Net};
-use crate::online::{self, Hosting};
+use crate::online::Hosting;
 use crate::sdl::{self, Rect};
 use crate::settings;
 use crate::terrain::Terrain;
 use crate::unit;
 use crate::world::*;
+use std::collections::BTreeMap;
 
 /// Test / automation switches, read from environment variables.
 #[derive(Clone, Default)]
@@ -29,7 +47,7 @@ pub struct Hooks {
     pub shots: Vec<(u32, String)>,
     /// the local player is played by the AI
     pub autoplay: bool,
-    /// a server starts the game by itself after this many milliseconds
+    /// a host starts the match by itself after this many milliseconds
     pub autostart: Option<u32>,
     /// print a status line every N milliseconds
     pub stats: Option<u32>,
@@ -43,6 +61,8 @@ pub struct Hooks {
     pub chill_after: Option<u32>,
     pub give_power: Option<String>,
     pub wall_test_done: bool,
+    /// (host) end each match after this many milliseconds, like End match
+    pub end_after: Option<u32>,
 }
 
 impl Hooks {
@@ -69,11 +89,12 @@ impl Hooks {
             chill_after: num("SNOWBALLZ_CHILL_AFTER"),
             give_power: std::env::var("SNOWBALLZ_GIVE_POWER").ok(),
             wall_test_done: false,
+            end_after: num("SNOWBALLZ_END_AFTER"),
         }
     }
 }
 
-/// The parts of a running game that aren't the world.
+/// The parts of a running match that aren't the world.
 pub struct Session {
     /// time of day: 0 = midnight, 44 = noon, wraps at 88
     pub time: i32,
@@ -90,9 +111,9 @@ pub struct Session {
     pub game_menu: Option<crate::game_menu::GameMenu>,
     /// a single player game (the Escape menu pauses it)
     pub single: bool,
-    /// hosting an online game (quitting ends it for everybody)
+    /// hosting an online game (ending the match ends it for everybody)
     pub hosting_online: bool,
-    /// the player chose Quit game
+    /// the player chose Quit game / End match / Leave match
     pub quit_requested: bool,
     /// The start countdown: game time stands still until this (real)
     /// time, then "Go!" shows until `go_until`.
@@ -102,6 +123,19 @@ pub struct Session {
 
 /// The countdown before a match (3, 2, 1) ...
 pub const COUNTDOWN_MS: u32 = 3000;
+/// ... and how long "Go!" stays.
+pub const GO_MS: u32 = 900;
+
+/// The host's id in the lobby (players get the next free ones; computer
+/// players get `FIRST_AI_ID` and up, so they never take a player's id).
+pub const HOST_ID: Pid = 1;
+const FIRST_AI_ID: Pid = 100;
+/// The most players in a lobby.
+pub const MAX_MEMBERS: usize = 12;
+/// A new connection that doesn't say hello this soon is dropped.
+const HELLO_MS: u32 = 10_000;
+/// The host waits this long for everybody to load a match.
+pub const LOAD_WAIT_MS: u32 = 60_000;
 
 /// A map's own music, written out of the map's zip to a temporary file
 /// (its path), so that it can be played.
@@ -113,21 +147,89 @@ fn unpack_map_music(map: &str) -> Option<String> {
     std::fs::write(&p, data).ok()?;
     Some(p.to_string_lossy().into_owned())
 }
-/// ... and how long "Go!" stays.
-pub const GO_MS: u32 = 900;
+
+/// Where somebody in the lobby is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberState {
+    Lobby = 0,
+    Loading = 1,
+    Playing = 2,
+}
+
+impl MemberState {
+    fn from_u8(v: u8) -> MemberState {
+        match v {
+            1 => MemberState::Loading,
+            2 => MemberState::Playing,
+            _ => MemberState::Lobby,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            MemberState::Lobby => "in the lobby",
+            MemberState::Loading => "loading...",
+            MemberState::Playing => "in the match",
+        }
+    }
+}
+
+/// Somebody in the lobby.
+pub struct Member {
+    pub id: Pid,
+    pub name: String,
+    pub color: [u8; 3],
+    /// (host) their connection; None: the host itself
+    pub conn: Option<ConnId>,
+    pub state: MemberState,
+    /// round trip time in ms
+    pub ping: u16,
+    /// (host) their snowballers for the next match (None: the map's mix)
+    pub loadout: Option<u16>,
+}
+
+impl Member {
+    pub fn glcolor(&self) -> [f32; 3] {
+        self.color.map(|c| c as f32 / 255.0)
+    }
+}
+
+/// Where the session is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Lobby,
+    /// the match is loaded: waiting for the others (or the host)
+    Waiting,
+    Playing,
+}
 
 pub struct Game {
     pub kind: GameType,
+    /// the map of the match (in the lobby: of the next one)
     pub mapname: String,
     pub world: Option<World>,
     pub session: Option<Session>,
-    pending_net: Option<Net>,
+    pub(crate) phase: Phase,
+    /// the network while no match holds it (in a match: `world.net`)
+    pub(crate) net: Option<Net>,
+    /// (online) my id, and who is in the lobby
+    pub(crate) me: Pid,
+    pub(crate) members: BTreeMap<Pid, Member>,
+    /// (host) connections that haven't said hello yet, and since when
+    pending: Vec<(ConnId, u32)>,
+    /// the lobby's chat (a match takes it over and hands it back)
+    pub(crate) chat: Chat,
+    pub(crate) log: Vec<Message>,
+    pub(crate) maps: Vec<MapInfo>,
+    /// (host) the start key was pressed
+    pub(crate) start_requested: bool,
+    /// the match goes on
     running: bool,
-    lobbying: bool,
-    disconnected_at: Option<u32>,
-    clock: Clock,
-    lobbybg: Tex,
-    snow: Tex,
+    /// leave the online session (back to the menu)
+    pub(crate) leave: bool,
+    /// (host) when the match was loaded (the wait for the others)
+    pub(crate) waiting_since: u32,
+    pub(crate) clock: Clock,
     cursor: Tex,
     hooks: Hooks,
     frame_errors: u32,
@@ -135,77 +237,31 @@ pub struct Game {
     started: u32,
     said: bool,
     last_stats: u32,
-    /// the local player's choice of snowballers (None: the map's mix)
-    loadout: Option<u16>,
-    /// the lobby's - and + buttons (screen pixels)
-    loadout_buttons: [Rect; 2],
+    last_pings: u32,
+    /// my choice of snowballers for `mapname` (None: the map's mix)
+    pub(crate) loadout: Option<u16>,
     /// hosting: the router's port forwarding and the addresses to share
-    hosting: Option<Hosting>,
-    /// the lobby's Copy buttons: (button, address)
-    copy_buttons: Vec<(Rect, String)>,
-    /// the address copied last, and when
-    copied: Option<(String, u32)>,
+    pub(crate) hosting: Option<Hosting>,
+    /// the lobby screen's buttons and such
+    pub(crate) ui: crate::lobby::Ui,
+    /// when the lobby opened (the autostart hook)
+    opened: u32,
 }
 
-fn fonts() -> (Font, Font) {
+pub fn fonts() -> (Font, Font) {
     let f = gfx::load_font("data/TSCu_Comic.ttf", 20).expect("font");
     (f, f.with_size(16))
 }
 
-/// Play one game (from the lobby to the winner / loser screen).
+/// Play: a single player match, or an online session (from its lobby
+/// until the player leaves it).
 pub fn play(kind: GameType, mapname: &str) -> Result<(), String> {
-    let kind_is_client = matches!(kind, GameType::Client(_));
-    let mut hosting = None;
-    let net = match &kind {
-        GameType::Single => None,
-        GameType::Server => {
-            let s = net::Server::start(net::PORT)?;
-            println!("Waiting for a connection");
-            hosting = Some(Hosting::start(net::PORT, s.has_ipv6(), s.adopter()));
-            Some(Net::Server(s))
-        }
-        GameType::Client(host) => {
-            // a game code goes through the relay server, anything else is
-            // an address
-            let c = match crate::relay::code_in(host) {
-                Some(code) => net::Client::from_stream(crate::relay::join(&code)?)?,
-                None => net::Client::connect(host, net::PORT)?,
-            };
-            c.conn.send(&Msg::NewPlayer { player_id: 0xffff, name: settings::player_name(), color: [0, 0, 0], loading: true });
-            Some(Net::Client(c))
-        }
-    };
-    let mut g = Game {
-        kind,
-        mapname: mapname.to_string(),
-        world: None,
-        session: None,
-        pending_net: net,
-        running: true,
-        lobbying: false,
-        disconnected_at: None,
-        clock: Clock::new(),
-        lobbybg: gfx::texture_sized("data/lobbybg.png", 256),
-        snow: gfx::texture("data/snow.png"),
-        cursor: gfx::texture_sized("data/mouse_cursor.png", 64),
-        hooks: Hooks::from_env(),
-        frame_errors: 0,
-        error: None,
-        started: sdl::ticks(),
-        said: false,
-        last_stats: 0,
-        loadout: match kind_is_client {
-            true => None,
-            false => settings::loadout(mapname),
-        },
-        loadout_buttons: [Rect::new(0, 0, 0, 0); 2],
-        hosting,
-        copy_buttons: Vec::new(),
-        copied: None,
-    };
-    let r = g.lobby();
+    let mut g = Game::new(kind.clone(), mapname)?;
+    match kind {
+        GameType::Single => g.single(),
+        _ => g.online(),
+    }
     g.shutdown();
-    r?;
     match g.error.take() {
         Some(e) => Err(e),
         None => Ok(()),
@@ -213,8 +269,71 @@ pub fn play(kind: GameType, mapname: &str) -> Result<(), String> {
 }
 
 impl Game {
-    fn is_server(&self) -> bool {
-        self.kind != GameType::Client(String::new()) && !matches!(self.kind, GameType::Client(_))
+    fn new(kind: GameType, mapname: &str) -> Result<Game, String> {
+        let (mut net, mut hosting, mut me) = (None, None, HOST_ID);
+        match &kind {
+            GameType::Single => {}
+            GameType::Server => {
+                let s = net::Server::start(net::PORT)?;
+                println!("Hosting a lobby on port {}", net::PORT);
+                hosting = Some(Hosting::start(net::PORT, s.has_ipv6()));
+                net = Some(Net::Server(s));
+            }
+            GameType::Client(host) => {
+                let c = net::Client::connect(host, net::PORT, &settings::player_name())?;
+                println!("Joined the lobby at {} as player {}", host, c.player_id);
+                me = c.player_id;
+                net = Some(Net::Client(c));
+            }
+        }
+        let maps = if kind == GameType::Single { Vec::new() } else { crate::menu::list_maps() };
+        // (a host whose map is gone: the first one)
+        let mapname = if kind == GameType::Server && !maps.iter().any(|m| m.filename == mapname) {
+            maps.first().map(|m| m.filename.clone()).unwrap_or_default()
+        } else {
+            mapname.to_string()
+        };
+        let mut g = Game {
+            loadout: settings::loadout(&mapname),
+            kind,
+            mapname,
+            world: None,
+            session: None,
+            phase: Phase::Lobby,
+            net,
+            me,
+            members: BTreeMap::new(),
+            pending: Vec::new(),
+            chat: Chat::default(),
+            log: Vec::new(),
+            maps,
+            start_requested: false,
+            running: false,
+            leave: false,
+            waiting_since: 0,
+            clock: Clock::new(),
+            cursor: gfx::texture_sized("data/mouse_cursor.png", 64),
+            hooks: Hooks::from_env(),
+            frame_errors: 0,
+            error: None,
+            started: sdl::ticks(),
+            said: false,
+            last_stats: 0,
+            last_pings: 0,
+            hosting,
+            ui: Default::default(),
+            opened: sdl::ticks(),
+        };
+        if g.kind == GameType::Server {
+            let color = free_color(g.members.values().map(|m| m.color).collect(), &mut crate::rng::Rng::from_time());
+            let me = Member { id: HOST_ID, name: settings::player_name(), color, conn: None, state: MemberState::Lobby, ping: 0, loadout: g.loadout };
+            g.members.insert(HOST_ID, me);
+        }
+        Ok(g)
+    }
+
+    pub(crate) fn is_server(&self) -> bool {
+        !matches!(self.kind, GameType::Client(_))
     }
 
     fn role(&self) -> Role {
@@ -225,19 +344,45 @@ impl Game {
         }
     }
 
-    fn net_mut(&mut self) -> Option<&mut Net> {
-        match self.world.as_mut() {
-            Some(w) => w.net.as_mut(),
-            None => self.pending_net.as_mut(),
+    /// A match is loaded (waiting to start, or running).
+    pub(crate) fn in_match(&self) -> bool {
+        self.phase != Phase::Lobby && self.world.is_some()
+    }
+
+    pub(crate) fn net_mut(&mut self) -> Option<&mut Net> {
+        match self.world.as_mut().and_then(|w| w.net.as_mut()) {
+            Some(n) => Some(n),
+            None => self.net.as_mut(),
+        }
+    }
+
+    pub(crate) fn server(&mut self) -> Option<&mut net::Server> {
+        match self.net_mut() {
+            Some(Net::Server(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// To everybody in the lobby (host) / to the host (player).
+    pub(crate) fn broadcast(&mut self, m: Msg) {
+        if let Some(n) = self.net_mut() {
+            n.send(&m);
+        }
+    }
+
+    fn send_to(&mut self, c: ConnId, m: Msg) {
+        if let Some(s) = self.server() {
+            s.send(&m, Some(&[c]), &[]);
         }
     }
 
     fn shutdown(&mut self) {
+        let reason = if self.kind == GameType::Server { "The host closed the lobby" } else { "left the lobby" };
         if let Some(w) = self.world.as_mut() {
-            w.shutdown_net();
+            w.shutdown_net(reason);
         }
-        if let Some(mut n) = self.pending_net.take() {
-            n.shutdown();
+        if let Some(mut n) = self.net.take() {
+            n.shutdown(reason);
         }
         // close the port on the router again
         self.hosting.take();
@@ -256,13 +401,18 @@ impl Game {
         gfx::present();
     }
 
+    /// Load a map for a match (the network moves into the world, and the
+    /// lobby's chat with it).
     fn load_data(&mut self, mapname: &str) -> Result<(), String> {
+        backgrounds::preload("loading");
         self.loading_progress(0.1);
         let (sw, sh) = gfx::screen_size();
         let view = View { x: 0.0, y: 0.0, w: sw, h: sh, zoom: settings::game_zoom(sh) };
-        let (chat, stat) = fonts();
-        let net = self.pending_net.take();
-        let w = World::load(mapname, self.role(), net, view, chat, stat)?;
+        let (chat_font, stat_font) = fonts();
+        let mut w = World::load(mapname, self.role(), None, view, chat_font, stat_font)?;
+        w.net = self.net.take();
+        w.messages = std::mem::take(&mut self.log);
+        self.chat = Chat::default();
         self.loading_progress(0.7);
         let terrain = Terrain::new(&w);
         let minimap = Minimap::new(&w);
@@ -292,327 +442,189 @@ impl Game {
         Ok(())
     }
 
-    fn lobby(&mut self) -> Result<(), String> {
-        self.running = true;
-        backgrounds::preload("loading");
-        self.loading_progress(0.0);
-        if self.is_server() {
-            let m = self.mapname.clone();
-            self.load_data(&m)?;
-            let name = settings::player_name();
-            let w = self.world.as_mut().unwrap();
-            let me = add_player(w, &name, None).ok_or("the map has no igloo for you")?;
-            w.me = Some(me);
-            w.players.get_mut(&me).unwrap().loading = false;
-            w.players.get_mut(&me).unwrap().loadout = self.loadout;
-            if self.hooks.autoplay {
-                w.players.get_mut(&me).unwrap().kind = PlayerKind::Ai;
-            }
-            w.send(Msg::ClientFinishedLoading { player_id: me });
-        }
-        if self.net_mut().is_some() {
-            self.lobbying = true;
-            while self.lobbying && self.running {
-                self.lobby_loop();
-            }
-        }
-        if self.running && self.world.is_some() {
-            self.run();
-        }
-        Ok(())
-    }
+    // -- single player ---------------------------------------------------------
 
-    fn lobby_loop(&mut self) {
-        self.clock.tick(35);
-        self.guarded(|g| g.handle_network());
-        self.check_connection();
-        if let (Some(t), true) = (self.hooks.autostart, self.is_server()) {
-            if sdl::ticks().wrapping_sub(self.started) > t {
-                self.lobbying = false;
-            }
+    fn single(&mut self) {
+        let map = self.mapname.clone();
+        if let Err(e) = self.load_data(&map) {
+            self.error = Some(format!("Could not load the map '{}': {}", map, e));
+            return;
         }
-        for e in gfx::events() {
-            match e.kind() {
-                sdl::QUIT => crate::quit(0),
-                sdl::KEYDOWN => {
-                    if e.key_repeat() {
-                        continue;
-                    }
-                    let k = e.key_sym();
-                    let chatting = self.world.as_ref().map(|w| w.chat.chatting).unwrap_or(false);
-                    if let Some(w) = self.world.as_mut() {
-                        w.chat.swallow_text = false;
-                    }
-                    if !chatting {
-                        match k {
-                            sdl::K_ESCAPE => {
-                                self.running = false;
-                                self.lobbying = false;
-                            }
-                            sdl::K_S => self.lobbying = false,
-                            sdl::K_LEFT | sdl::K_MINUS | sdl::K_KP_MINUS => self.change_loadout(-1),
-                            sdl::K_RIGHT | sdl::K_EQUALS | sdl::K_KP_PLUS => self.change_loadout(1),
-                            _ => {
-                                if let Some(w) = self.world.as_mut() {
-                                    ctrl::chat_keys(w, k);
-                                }
-                            }
-                        }
-                    } else if let Some(w) = self.world.as_mut() {
-                        ctrl::handle_chatting(w, k);
-                    }
-                }
-                sdl::TEXTINPUT => {
-                    if let Some(w) = self.world.as_mut() {
-                        ctrl::chat_text(w, &e.text());
-                    }
-                }
-                sdl::MOUSEBUTTONDOWN if e.button() == 1 => {
-                    let (mx, my) = gfx::mouse_pos();
-                    let hit = |r: &Rect| mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
-                    if hit(&self.loadout_buttons[0]) {
-                        self.change_loadout(-1);
-                    } else if hit(&self.loadout_buttons[1]) {
-                        self.change_loadout(1);
-                    } else if let Some((_, addr)) = self.copy_buttons.iter().find(|(r, _)| hit(r)) {
-                        if sdl::set_clipboard(addr) {
-                            self.copied = Some((addr.clone(), sdl::ticks()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(w) = self.world.as_mut() {
-            ctrl::chat_backspace_repeat(w);
-        }
-        self.draw_lobby();
-    }
-
-    /// The local player's loadout: (snowballers, total), once the map is known.
-    fn current_loadout(&self) -> Option<(u16, u16)> {
-        let w = self.world.as_ref()?;
-        let (total, default) = w.igloo_penguins();
-        if total == 0 {
-            return None;
-        }
-        Some((self.loadout.unwrap_or(default).min(total), total))
-    }
-
-    /// One more (+1) or one less (-1) snowballer for the local player.
-    fn change_loadout(&mut self, d: i32) {
-        let Some((cur, total)) = self.current_loadout() else { return };
-        let n = (cur as i32 + d).clamp(0, total as i32) as u16;
-        self.loadout = Some(n);
-        settings::set_loadout(&self.mapname, n);
-        let server = self.is_server();
         let w = self.world.as_mut().unwrap();
-        if server {
-            if let Some(p) = w.me.and_then(|me| w.players.get_mut(&me)) {
-                p.loadout = Some(n);
-            }
-        } else if w.me.is_some() {
-            w.send(Msg::Loadout { building_id: 0xffff, snowballers: n });
-        }
-    }
-
-    /// The loadout chooser at the top of the lobby (screen pixels, y down).
-    fn draw_loadout(&mut self, sw: i32, sh: i32) {
-        let Some((n, total)) = self.current_loadout() else {
-            self.loadout_buttons = [Rect::new(0, 0, 0, 0); 2];
+        let color = free_color(Vec::new(), &mut w.rng);
+        let Some(me) = add_player(w, HOST_ID, &settings::player_name(), color) else {
+            self.error = Some("The map has no igloo for you".into());
             return;
         };
-        let (font, small) = fonts();
-        let cx = sw / 2;
-        // text at a top-left screen position (the UI is y up)
-        let text = |f: &Font, x: i32, top: i32, t: &str, c: [f32; 4]| {
-            let (_, th) = f.size_of(t);
-            f.render(x as f64, (sh - top - th) as f64, t, c);
-        };
-        let black = [0.0, 0.0, 0.0, 1.0];
-        let title = "Your penguins for this match:";
-        let (tw, _) = font.size_of(title);
-        text(&font, cx - tw / 2, 30, title, black);
-        let mix = format!("{} snowballers  /  {} workers", n, total - n);
-        let (mw, _) = font.size_of(&mix);
-        let (bw, bh, top) = (40, 34, 66);
-        let minus = Rect::new(cx - mw / 2 - 20 - bw, top, bw, bh);
-        let plus = Rect::new(cx + mw / 2 + 20, top, bw, bh);
-        let (mx, my) = gfx::mouse_pos();
-        for (r, label, enabled) in [(minus, "-", n > 0), (plus, "+", n < total)] {
-            let hover = mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
-            let c = match (enabled, hover) {
-                (false, _) => (120, 130, 160, 200),
-                (true, true) => (70, 110, 230, 255),
-                (true, false) => (40, 70, 190, 255),
-            };
-            gfx::fill_screen_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), (20, 30, 80, 255));
-            gfx::fill_screen_rect(r, c);
-            let (lw, lh) = font.size_of(label);
-            text(&font, r.x + (r.w - lw) / 2, r.y + (r.h - lh) / 2, label, [1.0; 4]);
+        w.me = Some(me);
+        let p = w.players.get_mut(&me).unwrap();
+        p.loading = false;
+        p.loadout = self.loadout;
+        if self.hooks.autoplay {
+            p.kind = PlayerKind::Ai;
         }
-        self.loadout_buttons = [minus, plus];
-        text(&font, cx - mw / 2, top + 4, &mix, black);
-        let hint = "Left / Right arrows or the - + buttons";
-        let (hw, _) = small.size_of(hint);
-        text(&small, cx - hw / 2, top + bh + 10, hint, [0.3, 0.3, 0.35, 1.0]);
+        self.phase = Phase::Playing;
+        self.run();
     }
 
-    /// The host's addresses for the other players (screen pixels, y down),
-    /// between the loadout chooser and the player list (which starts at
-    /// `bottom`).
-    fn draw_online(&mut self, sw: i32, sh: i32, bottom: i32) {
-        self.copy_buttons.clear();
-        let Some(h) = self.hosting.as_ref() else { return };
-        let (font, small) = fonts();
-        let text = |f: &Font, x: i32, top: i32, t: &str, c: [f32; 4]| {
-            let (_, th) = f.size_of(t);
-            f.render(x as f64, (sh - top - th) as f64, t, c);
-        };
-        let black = [0.0, 0.0, 0.0, 1.0];
-        let grey = [0.25, 0.25, 0.3, 1.0];
-        let pw = (sw - 40).min(760);
-        let x0 = (sw - pw) / 2;
-        let col = x0 + 160;
-        let wrap_w = pw - 172;
-        let relay = h.relay();
-        let (code, code_notes) = online::code_lines(&relay);
-        let (public, notes) = online::internet_lines(&h.internet(), h.port, h.lan, code.is_some());
-        let fmt = |ip: String| net::format_address(&ip, h.port, net::PORT);
-        let mut rows: Vec<(&str, Option<String>, Vec<String>)> = Vec::new();
-        if relay != crate::relay::Status::Off {
-            rows.push(("Game code:", code, code_notes));
-        }
-        rows.push(("Internet:", public, notes));
-        if let Some(ip) = h.lan {
-            rows.push(("Same network:", Some(fmt(ip.to_string())), Vec::new()));
-        }
-        if let Some(ip) = h.ipv6 {
-            let note = "Works if both of you have IPv6 and the router lets the game in.".to_string();
-            rows.push(("IPv6:", Some(fmt(ip.to_string())), vec![note]));
-        }
-        let wrapped: Vec<Vec<String>> = rows.iter().map(|r| r.2.iter().flat_map(|n| wrap(&small, n, wrap_w)).collect()).collect();
-        let (row_h, note_h) = (37, 19);
-        let row_height = |addr: bool, n: usize| {
-            let n = n as i32;
-            if addr {
-                row_h + note_h * n
-            } else {
-                row_h.max(7 + note_h * n + 6)
+    // -- online ----------------------------------------------------------------
+
+    fn online(&mut self) {
+        crate::menu_music();
+        while !self.leave {
+            match self.phase {
+                Phase::Lobby if self.start_requested => {
+                    self.start_requested = false;
+                    self.host_match();
+                }
+                Phase::Lobby => self.lobby_frame(),
+                Phase::Waiting => self.waiting_frame(),
+                Phase::Playing => {
+                    self.run();
+                    self.after_match();
+                }
             }
-        };
-        let total = |notes: bool| {
-            44 + rows
-                .iter()
-                .zip(&wrapped)
-                .map(|(r, w)| row_height(r.1.is_some(), if notes { w.len() } else { (r.1.is_none() && !w.is_empty()) as usize }))
-                .sum::<i32>()
-        };
-        let top = 140;
-        // too little room (small window, many players): notes shortened
-        let full = top + total(true) <= bottom;
-        let height = total(full);
-        if top + height > bottom + 60 {
-            return; // a very small window: the terminal shows the addresses
         }
-        gfx::fill_screen_rect(Rect::new(x0 - 2, top - 2, pw + 4, height + 4), (90, 110, 160, 160));
-        gfx::fill_screen_rect(Rect::new(x0, top, pw, height), (250, 252, 255, 215));
-        let title = if relay != crate::relay::Status::Off {
-            "Online game - friends join with the code (or an address):"
-        } else {
-            "Online game - friends join with one of these addresses:"
-        };
-        text(&font, x0 + 12, top + 6, title, black);
-        let mut y = top + 38;
-        let (mx, my) = gfx::mouse_pos();
-        let now = sdl::ticks();
-        for ((label, addr, _), notes) in rows.iter().zip(&wrapped) {
-            let notes: &[String] = if full { notes } else { &notes[..notes.len().min(addr.is_none() as usize)] };
-            text(&font, x0 + 12, y + 4, label, black);
-            match addr {
-                Some(a) => {
-                    text(&font, col, y + 4, a, [0.05, 0.15, 0.55, 1.0]);
-                    let r = Rect::new(x0 + pw - 100, y + 2, 88, 28);
-                    let hover = mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
-                    gfx::fill_screen_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), (20, 30, 80, 255));
-                    gfx::fill_screen_rect(r, if hover { (70, 110, 230, 255) } else { (40, 70, 190, 255) });
-                    let done = matches!(&self.copied, Some((c, t)) if c == a && now.wrapping_sub(*t) < 2000);
-                    let caption = if done { "Copied!" } else { "Copy" };
-                    let (cw, ch) = small.size_of(caption);
-                    text(&small, r.x + (r.w - cw) / 2, r.y + (r.h - ch) / 2, caption, [1.0; 4]);
-                    self.copy_buttons.push((r, a.clone()));
-                    for (i, n) in notes.iter().enumerate() {
-                        text(&small, col, y + row_h - 4 + note_h * i as i32, n, grey);
+    }
+
+    /// (host) Load the lobby's map and give everybody an igloo; the match
+    /// starts once they have loaded it.
+    fn host_match(&mut self) {
+        let map = self.mapname.clone();
+        if !self.maps.iter().any(|m| m.filename == map) {
+            self.lobby_notice("Pick a map first");
+            return;
+        }
+        println!("Loading a match on {}", map);
+        self.broadcast(Msg::MatchLoad { mapname: map.clone() });
+        let ids: Vec<Pid> = self.members.keys().copied().collect();
+        for &id in &ids {
+            let m = self.members.get_mut(&id).unwrap();
+            m.state = if m.conn.is_some() { MemberState::Loading } else { MemberState::Playing };
+            self.send_member(id);
+        }
+        if let Err(e) = self.load_data(&map) {
+            self.lobby_notice(&format!("Could not load the map '{}': {}", map, e));
+            self.back_to_lobby();
+            return;
+        }
+        let w = self.world.as_mut().unwrap();
+        // everybody in the lobby, the host first (igloos at random)
+        for id in ids {
+            let m = &self.members[&id];
+            match add_player(w, id, &m.name, m.color) {
+                Some(p) => {
+                    let pl = w.players.get_mut(&p).unwrap();
+                    pl.connection = m.conn;
+                    pl.loading = m.conn.is_some();
+                    pl.loadout = if m.conn.is_some() { m.loadout } else { self.loadout };
+                    if id == HOST_ID {
+                        w.me = Some(p);
+                        if self.hooks.autoplay {
+                            pl.kind = PlayerKind::Ai;
+                        }
                     }
                 }
                 None => {
-                    for (i, n) in notes.iter().enumerate() {
-                        text(&small, col, y + 7 + note_h * i as i32, n, grey);
-                    }
+                    let name = m.name.clone();
+                    w.notice(&format!("{} watches: every igloo of the map is taken", name));
                 }
             }
-            y += row_height(addr.is_some(), notes.len());
+        }
+        self.waiting_since = sdl::ticks();
+        self.phase = Phase::Waiting;
+    }
+
+    /// (host) Everybody has loaded (or the host doesn't wait any longer):
+    /// the computer players join and the match starts.
+    pub(crate) fn start_match(&mut self) {
+        let w = self.world.as_mut().unwrap();
+        apply_loadouts(w);
+        add_map_players(w);
+        crate::ai::send_levels(w);
+        // (players still loading get the match as it stands when done)
+        w.send(Msg::GameStart);
+        println!("The match starts ({} players)", w.players.len());
+        self.phase = Phase::Playing;
+    }
+
+    /// (player) Load the match the host started.
+    fn client_load(&mut self, mapname: &str) {
+        println!("Loading the match on {}", mapname);
+        if let Err(e) = self.load_data(mapname) {
+            self.lobby_notice(&format!("Could not load the map '{}': {} - you need the same maps as the host", mapname, e));
+            self.broadcast(Msg::MatchLeave);
+            self.world = None;
+            self.session = None;
+            return;
+        }
+        let me = self.me;
+        self.world.as_mut().unwrap().send(Msg::ClientFinishedLoading { player_id: me });
+        self.waiting_since = sdl::ticks();
+        self.phase = Phase::Waiting;
+    }
+
+    /// The match is over (or left): the network and the chat go back to
+    /// the lobby, the winner / loser screen shows, and the lobby opens.
+    fn after_match(&mut self) {
+        let quit = self.session.as_ref().is_some_and(|s| s.quit_requested);
+        let ended = self.world.as_ref().is_some_and(|w| w.players.values().any(|p| p.victory == Some(true)));
+        if let Some(w) = self.world.as_mut() {
+            self.net = w.net.take();
+            self.log = std::mem::take(&mut w.messages);
+            w.chat = Chat::default();
+        }
+        if self.is_server() {
+            if !self.leave {
+                self.broadcast(Msg::MatchEnd);
+            }
+        } else if quit && !self.leave {
+            self.broadcast(Msg::MatchLeave);
+        }
+        self.phase = Phase::Lobby;
+        if !self.is_server() {
+            if let Some(m) = self.members.get_mut(&self.me) {
+                m.state = MemberState::Lobby;
+            }
+        }
+        if ended && !quit && !self.leave {
+            self.end_screen();
+        }
+        self.back_to_lobby();
+    }
+
+    /// Back in the lobby: no match, everybody in the lobby.
+    pub(crate) fn back_to_lobby(&mut self) {
+        if let Some(w) = self.world.as_mut() {
+            if self.net.is_none() {
+                self.net = w.net.take();
+            }
+            if self.log.is_empty() {
+                self.log = std::mem::take(&mut w.messages);
+            }
+        }
+        if self.world.is_some() {
+            println!("Back in the lobby");
+        }
+        self.world = None;
+        self.session = None;
+        self.phase = Phase::Lobby;
+        self.opened = sdl::ticks();
+        clock::set_paused(false);
+        sdl::show_cursor(true);
+        if self.is_server() {
+            let ids: Vec<Pid> = self.members.keys().copied().collect();
+            for id in ids {
+                self.members.get_mut(&id).unwrap().state = MemberState::Lobby;
+                self.send_member(id);
+            }
+        }
+        if !self.leave {
+            crate::menu_music();
         }
     }
 
-    fn draw_lobby(&mut self) {
-        let (sw, sh) = gfx::screen_size();
-        gfx::clear((0, 0, 0));
-        gfx::begin_ui();
-        // snow everywhere (the texture at 2x)
-        let mut y = 0;
-        while y < sh {
-            let mut x = 0;
-            while x < sw {
-                gfx::blit(&self.snow, None, Rect::new(x, y, 512, 512), 1.0);
-                x += 512;
-            }
-            y += 512;
-        }
-        self.lobbybg.draw(0.0, 60.0, [1.0; 4], 1.0);
-        let (chat_font, _) = fonts();
-        let black = [0.0, 0.0, 0.0, 1.0];
-        if let Some(w) = self.world.as_mut() {
-            if w.chat.chatting {
-                gfx::fill_rect(0.0, 0.0, sw as f64, 60.0, Some([0.0, 0.0, 0.0, 0.75]));
-                if !w.chat.help.is_empty() {
-                    chat_font.render(10.0, 30.0, &w.chat.help, [0.65, 0.65, 0.65, 1.0]);
-                }
-                chat_font.render(10.0, 0.0, &format!("{}_", w.chat.msg), [1.0; 4]);
-            }
-            display::draw_messages(w);
-        }
-        let cx = sw as f64 / 2.0;
-        if self.is_server() {
-            chat_font.render(cx - 200.0, 20.0, "Waiting for connections - Press 'S' to start", black);
-        } else {
-            chat_font.render(cx - 230.0, 20.0, "Waiting for more players to join - Press 'Enter' to chat", black);
-        }
-        let mut i = 0.0;
-        if let Some(w) = self.world.as_ref() {
-            for p in w.players.values() {
-                let mut t = p.name.clone();
-                let a = if p.loading {
-                    t.push_str(" (loading)");
-                    0.35
-                } else {
-                    1.0
-                };
-                chat_font.render(cx - 60.0, 100.0 + 23.0 * i, &t, [p.glcolor[0], p.glcolor[1], p.glcolor[2], a]);
-                i += 1.0;
-            }
-        }
-        chat_font.render(cx - 80.0, 100.0 + 23.0 * i, "Players:", black);
-        self.draw_loadout(sw, sh);
-        // the online panel ends above "Players:" (screen pixels, y down)
-        let players_top = sh - (100 + 23 * i as i32) - 30;
-        self.draw_online(sw, sh, players_top);
-        if settings::get_option("cursor") == "1" {
-            let (mx, my) = gfx::mouse_pos();
-            self.cursor.draw(mx as f64, (sh - 64 - my) as f64, [1.0; 4], 1.0);
-        }
-        gfx::present();
-    }
+    // -- the match ---------------------------------------------------------------
 
     fn run(&mut self) {
         {
@@ -638,15 +650,19 @@ impl Game {
             s.last_alert_tick = now;
         }
         self.started = sdl::ticks();
-        if self.is_server() {
-            apply_loadouts(self.world.as_mut().unwrap());
-            add_map_players(self.world.as_mut().unwrap());
-            crate::ai::send_levels(self.world.as_mut().unwrap());
+        self.running = true;
+        if self.kind == GameType::Single {
+            let w = self.world.as_mut().unwrap();
+            apply_loadouts(w);
+            add_map_players(w);
         }
         {
             let w = self.world.as_mut().unwrap();
             w.started = true;
             w.started_at = clock::now();
+            if w.me.is_none() {
+                w.spectating = true;
+            }
         }
         look_at_starting_igloo(self.world.as_mut().unwrap());
         test_look(self.world.as_mut().unwrap());
@@ -657,60 +673,51 @@ impl Game {
             s.countdown_until = Some(sdl::ticks().wrapping_add(COUNTDOWN_MS));
             clock::set_paused(true);
         }
-        if self.kind == GameType::Server {
-            self.world.as_mut().unwrap().send(Msg::GameStart);
+        if let Some(a) = self.hosting.as_ref().and_then(|h| h.best_address()) {
             // a reminder of the address, for friends who are late
-            if let Some(h) = &self.hosting {
-                let w = self.world.as_mut().unwrap();
-                if let Some(code) = h.code() {
-                    w.notice_copy(&format!("Friends can still join during the game with the code {}", code), &code);
-                } else {
-                    let addr = online::internet_lines(&h.internet(), h.port, h.lan, false).0.or_else(|| h.lan.map(|ip| net::format_address(&ip.to_string(), h.port, net::PORT)));
-                    if let Some(a) = addr {
-                        w.notice_copy(&format!("Friends can still join during the game: {}", a), &a);
-                    }
-                }
-            }
+            self.world.as_mut().unwrap().notice_copy(&format!("Friends can still join during the match: {}", a), &a);
         }
-        while self.running {
+        while self.running && !self.leave && self.phase == Phase::Playing {
             let fps_cap = settings::fps_cap();
             if self.is_server() {
                 self.guarded(|g| g.ai_loop());
             }
             if self.kind != GameType::Single {
                 self.guarded(|g| g.handle_network());
-                self.check_connection();
+            }
+            if self.world.is_none() {
+                break;
             }
             self.frame(fps_cap);
-            // the game is over when somebody has won; a defeated player
-            // keeps watching (and the host keeps the game going)
+            // the match is over when somebody has won; a defeated player
+            // keeps watching (and the host keeps the match going)
             let w = self.world.as_mut().unwrap();
-            if let Some(me) = w.me {
-                let mine = w.players.get(&me).and_then(|p| p.victory);
-                let someone_won = w.players.values().any(|p| p.victory == Some(true));
-                if mine == Some(true) || someone_won {
-                    self.running = false;
-                } else if mine == Some(false) && !w.spectating {
+            if w.players.values().any(|p| p.victory == Some(true)) {
+                self.running = false;
+            } else if let Some(me) = w.me {
+                if w.players.get(&me).and_then(|p| p.victory) == Some(false) && !w.spectating {
                     w.spectating = true;
                     for &u in &w.selected {
                         w.units[u].selected = false;
                     }
                     w.selected.clear();
-                    w.notice("You were defeated. You can keep watching the game; press Esc for the menu.");
+                    w.notice("You were defeated. You can keep watching the match; press Esc for the menu.");
                 }
             }
         }
         clock::set_paused(false);
         audio::fade_out(1000);
-        let quit = self.session.as_ref().map(|s| s.quit_requested).unwrap_or(false);
-        if self.disconnected_at.is_none() && !quit {
-            self.end_screen();
+        if self.kind == GameType::Single {
+            let quit = self.session.as_ref().map(|s| s.quit_requested).unwrap_or(false);
+            if !quit {
+                self.end_screen();
+            }
         }
     }
 
     /// Run a step; a panic in it is logged and the game carries on (only a
     /// step that keeps failing ends the game).
-    fn guarded(&mut self, f: impl FnOnce(&mut Game)) {
+    pub(crate) fn guarded(&mut self, f: impl FnOnce(&mut Game)) {
         crashlog::set_guarded(true);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         crashlog::set_guarded(false);
@@ -738,7 +745,7 @@ impl Game {
                 if (now.wrapping_sub(t) as i32) >= 0 {
                     s.countdown_until = None;
                     s.go_until = Some(now.wrapping_add(GO_MS));
-                    if s.game_menu.is_none() {
+                    if s.game_menu.is_none() || !s.single {
                         clock::set_paused(false);
                     }
                 } else if !clock::is_paused() {
@@ -810,11 +817,117 @@ impl Game {
                 }
             }
         }
+        if std::env::var("SNOWBALLZ_SNOW_TEST").is_ok() && self.is_server() {
+            // test hook: my workers sent to the snow mounds; their snow,
+            // then a wall planned with it
+            if let Some(w) = self.world.as_mut() {
+                unit::snow_test(w, elapsed);
+            }
+        }
         if std::env::var("SNOWBALLZ_PATH_TEST").is_ok() && self.is_server() {
             // test hook: a wall (a cup, open the far side) between my
             // penguins and a spot they are sent to; how many get there
             if let Some(w) = self.world.as_mut() {
                 crate::path::test_hook(w, elapsed);
+            }
+        }
+        if std::env::var("SNOWBALLZ_SEND_TEST").is_ok() && self.is_server() {
+            // test hook: one snowballer and one worker each sent alone to a
+            // spot 6 tiles below my igloo; then, every second, how far from
+            // it they are and whether they moved
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SENT: AtomicU32 = AtomicU32::new(0);
+            static LAST: std::sync::Mutex<Vec<(usize, (i32, i32))>> = std::sync::Mutex::new(Vec::new());
+            if let Some(w) = self.world.as_mut() {
+                let me = w.me;
+                let Some(b) = (0..w.buildings.len()).find(|&b| w.buildings[b].player == me && me.is_some()) else { return };
+                let spot = (w.buildings[b].x + 1, w.buildings[b].y + 8);
+                let out = |w: &World, k: UnitKind| (0..w.units.len()).find(|&u| w.igloo_player(u) == me && w.units[u].kind == k && w.units[u].state != State::InBuilding);
+                let mut last = LAST.lock().unwrap();
+                if elapsed > 4000 && SENT.load(Ordering::Relaxed) == 0 {
+                    SENT.store(1, Ordering::Relaxed);
+                    for k in [UnitKind::Snowballer, UnitKind::Worker] {
+                        if let Some(u) = out(w, k) {
+                            let target = (spot.0 + if k == UnitKind::Worker { 3 } else { 0 }, spot.1);
+                            unit::set_job(w, u, target, false, 1);
+                            last.push((u, target));
+                        }
+                    }
+                    ctrl::look_at(w, (spot.0 * 32) as f64, (spot.1 * 32) as f64);
+                } else if elapsed % 1000 < 20 && !last.is_empty() {
+                    let line: Vec<String> = last.iter().map(|&(u, t)| format!("{:?} {} tiles away", w.units[u].kind, (w.units[u].x - t.0).abs().max((w.units[u].y - t.1).abs()))).collect();
+                    println!("SENDTEST t={} {}", elapsed, line.join(", "));
+                }
+            }
+        }
+        if std::env::var("SNOWBALLZ_STOP_TEST").is_ok() && self.is_server() {
+            // test hook: my penguins out on the snow stopped (O); a wall
+            // planned right through one of them; then, every second, how
+            // far the wall got and how many stopped penguins moved
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static STEP: AtomicU32 = AtomicU32::new(0);
+            static LINE: AtomicU32 = AtomicU32::new(0);
+            if let Some(w) = self.world.as_mut() {
+                let out: Vec<usize> = (0..w.units.len()).filter(|&u| w.igloo_player(u) == w.me && !matches!(w.units[u].state, State::InBuilding | State::Entering)).collect();
+                let step = STEP.load(Ordering::Relaxed);
+                if elapsed > 5000 && step == 0 {
+                    STEP.store(1, Ordering::Relaxed);
+                    for &u in &out {
+                        w.units[u].selected = true;
+                        w.selected.insert(u);
+                    }
+                    if std::env::var("SNOWBALLZ_STOP_TEST").is_ok_and(|v| v == "idle") {
+                        // (no orders at all: to compare with)
+                        for &u in &out {
+                            w.units[u].selected = false;
+                        }
+                    } else {
+                        ctrl::disban_units(w);
+                    }
+                    w.selected.clear();
+                    // a line through the first snowballer stopped, across
+                    let Some(&v) = out.iter().find(|&&u| w.units[u].kind == UnitKind::Snowballer) else { return };
+                    let (x, y) = (w.units[v].x, w.units[v].y);
+                    let workers: Vec<usize> = out.iter().copied().filter(|&u| w.units[u].kind == UnitKind::Worker).collect();
+                    let no_wall = std::env::var("SNOWBALLZ_STOP_TEST").is_ok_and(|v| v == "nowall" || v == "idle");
+                    // (the wall's snow)
+                    if let Some(b) = (0..w.buildings.len()).find(|&b| w.buildings[b].player == w.me && w.me.is_some()) {
+                        w.add_storage(b, ResKind::Snow, 7 * crate::wall::SNOW_PER_TILE);
+                    }
+                    let n = if no_wall { 0 } else { crate::wall::plan(w, w.me, (x - 3, y), (x + 3, y), (0, 1), &workers) };
+                    LINE.store(((x as u32) << 16) | y as u32, Ordering::Relaxed);
+                    ctrl::look_at(w, (x * 32) as f64, (y * 32) as f64);
+                    println!("STOPTEST stopped {}, wall of {} through unit {} at {:?} ({} workers)", out.len(), n, v, (x, y), workers.len());
+                }
+                if step == 1 && elapsed % 1000 < 20 {
+                    let l = LINE.load(Ordering::Relaxed);
+                    let (lx, ly) = ((l >> 16) as i32, (l & 0xffff) as i32);
+                    let built = w.walls.iter().filter(|s| s.built() && s.y == ly && (s.x - lx).abs() <= 3).count();
+                    let on = (0..w.units.len()).filter(|&u| w.units[u].y == ly && (w.units[u].x - lx).abs() <= 3 && w.units[u].state != State::InBuilding).count();
+                    let walking = out.iter().filter(|&&u| w.units[u].moving && w.units[u].kind == UnitKind::Snowballer).count();
+                    let working: Vec<usize> = (0..w.units.len()).filter(|&u| w.units[u].state == State::Gathering && w.units[u].build_wall.is_some()).collect();
+                    let front = working.iter().filter(|&&u| w.units[u].build_wall.is_some_and(|i| w.walls[i].in_front((w.units[u].x, w.units[u].y)))).count();
+                    // (steps the stopped snowballers took since the last line)
+                    static LAST: std::sync::Mutex<Vec<(usize, (i32, i32))>> = std::sync::Mutex::new(Vec::new());
+                    let sb: Vec<(usize, (i32, i32))> = out.iter().filter(|&&u| w.units[u].kind == UnitKind::Snowballer).map(|&u| (u, (w.units[u].x, w.units[u].y))).collect();
+                    let mut last = LAST.lock().unwrap();
+                    let steps = sb.iter().filter(|(u, p)| last.iter().any(|(v, q)| v == u && q != p)).count();
+                    if std::env::var("SNOWBALLZ_STOP_TEST").is_ok_and(|v| v == "2") {
+                        for (u, p) in sb.iter().filter(|(u, p)| last.iter().any(|(v, q)| v == u && q != p)) {
+                            let un = &w.units[*u];
+                            println!("STOPTEST   moved {} {:?} warmth {} target {:?} sr {} hunt {:?} gtb {:?} snowballs {}", u, un.state, un.warmth, un.target_pos.map(|t| (t.0 - p.0, t.1 - p.1)), un.stray_range, un.hunt, un.go_to_building(), un.snowballs);
+                        }
+                    }
+                    *last = sb.clone();
+                    println!("STOPTEST t={} wall built {}/7, penguins on the line {}, walking {}, building from behind {} / in front {}, snowballers moved {} of {}", elapsed, built, on, walking, working.len() - front, front, steps, sb.len());
+                }
+            }
+        }
+        if std::env::var("SNOWBALLZ_RING_TEST").is_ok() && self.is_server() {
+            // test hook: a ring of two layers round my igloo; do the
+            // builders wall themselves in?
+            if let Some(w) = self.world.as_mut() {
+                crate::wall::test_rings(w, elapsed);
             }
         }
         if std::env::var("SNOWBALLZ_HUNT_TEST").is_ok() && self.is_server() {
@@ -859,6 +972,15 @@ impl Game {
                 }
             }
         }
+        if let Some(t) = self.hooks.end_after {
+            if elapsed > t && self.is_server() && self.kind != GameType::Single {
+                println!("END MATCH (test hook)");
+                self.running = false;
+                if let Some(s) = self.session.as_mut() {
+                    s.quit_requested = true;
+                }
+            }
+        }
         if let Some(q) = self.hooks.quit_after {
             if elapsed > q {
                 if let Some(w) = self.world.as_ref() {
@@ -870,11 +992,19 @@ impl Game {
         }
     }
 
+    /// (test hook) The host starts the match by itself (each time the
+    /// lobby opens).
+    pub(crate) fn autostart_due(&mut self) -> bool {
+        self.hooks.autostart.is_some_and(|t| sdl::ticks().wrapping_sub(self.opened) > t)
+    }
+
     fn ai_loop(&mut self) {
         let w = self.world.as_mut().unwrap();
         let s = self.session.as_mut().unwrap();
         let now = clock::now();
         crate::plugins::tick(w);
+        crate::igloo::tick(w);
+        crate::unit::regen_tick(w);
         crate::alliance::tick(w);
         crate::wall::tick(w);
         // (each computer player thinks at its level's pace: see ai::run)
@@ -901,15 +1031,6 @@ impl Game {
         }
     }
 
-    fn check_connection(&mut self) {
-        if let Some(t) = self.disconnected_at {
-            if clock::now().wrapping_sub(t) > 3000 {
-                self.running = false;
-                self.lobbying = false;
-            }
-        }
-    }
-
     fn end_screen(&mut self) {
         if self.hooks.skip_end {
             if let Some(w) = self.world.as_ref() {
@@ -917,7 +1038,7 @@ impl Game {
             }
             return;
         }
-        let w = self.world.as_ref().unwrap();
+        let Some(w) = self.world.as_ref() else { return };
         let won = w.me.and_then(|p| w.players.get(&p)).and_then(|p| p.victory).unwrap_or(false);
         let name = if won { "winner" } else { "loser" };
         sdl::show_cursor(true);
@@ -926,8 +1047,17 @@ impl Game {
         let shown = sdl::ticks();
         // (screenshot hook: SNOWBALLZ_END_SHOT=path)
         let mut shot = std::env::var("SNOWBALLZ_END_SHOT").ok();
+        let online = self.kind != GameType::Single;
         loop {
             self.clock.tick(35);
+            // (the lobby keeps going meanwhile: players join, the next
+            // match may start)
+            if online {
+                self.guarded(|g| g.handle_network());
+                if self.phase != Phase::Lobby || self.leave || self.world.is_none() {
+                    return;
+                }
+            }
             // (a moment before a key or click counts, so the last order of
             // the match doesn't skip the screen)
             let ready = sdl::ticks().wrapping_sub(shown) > 1200;
@@ -947,6 +1077,15 @@ impl Game {
             backgrounds::draw(name, alpha);
             let w = self.world.as_ref().unwrap();
             crate::stats::draw_screen(w, won, ((alpha - 0.3) / 0.7).max(0.0));
+            if online && ready {
+                let (font, _) = fonts();
+                let t = "Click or press a key to go back to the lobby";
+                let (sw, sh) = gfx::screen_size();
+                let tw = crate::glass::text_w(font, t);
+                let (x, top) = ((sw as f64 - tw) / 2.0, sh as f64 - 64.0);
+                crate::glass::panel(x - 16.0, top - 8.0, tw + 32.0, 40.0);
+                crate::glass::text(font, x, top, t, crate::glass::TEXT);
+            }
             if ready && alpha >= 1.0 {
                 if let Some(p) = shot.take() {
                     crate::gfx::set_present_hook(Some(p));
@@ -958,120 +1097,433 @@ impl Game {
         }
     }
 
-    // -- network ---------------------------------------------------------------
+    // -- network -------------------------------------------------------------------
 
-    fn handle_network(&mut self) {
-        let mut new_conns = Vec::new();
-        let events = match self.net_mut() {
-            Some(Net::Server(s)) => {
-                new_conns = s.accept();
-                s.poll()
-            }
-            Some(n) => n.poll(),
+    /// New connections, messages and disconnections since the last frame
+    /// (in the lobby and in a match).
+    pub(crate) fn handle_network(&mut self) {
+        let now = sdl::ticks();
+        let (new_conns, events) = match self.net_mut() {
+            Some(Net::Server(s)) => (s.accept(), s.poll()),
+            Some(n) => (Vec::new(), n.poll()),
             None => return,
         };
         for c in new_conns {
-            let m = Msg::Mapname { mapname: self.mapname.clone() };
-            self.world.as_mut().unwrap().send_to(m, &[c], &[]);
+            self.pending.push((c, now));
+        }
+        // (newcomers that never say hello are dropped)
+        let late: Vec<ConnId> = self.pending.iter().filter(|p| now.wrapping_sub(p.1) > HELLO_MS).map(|p| p.0).collect();
+        for c in late {
+            self.pending.retain(|p| p.0 != c);
+            if let Some(s) = self.server() {
+                if let Some(conn) = s.get(c) {
+                    conn.close_now();
+                }
+                s.drop_connection(c);
+            }
         }
         for e in events {
             match e {
-                NetEvent::Disconnected(c, reason) => self.handle_disconnected(c, &reason),
+                NetEvent::Disconnected(c, reason) => self.disconnected(c, &reason),
                 NetEvent::Msg(m, c) => {
                     if self.is_server() {
-                        if let Some(w) = self.world.as_mut() {
-                            server_message(w, m, c);
-                        }
+                        self.host_message(m, c);
                     } else {
-                        self.client_message(m);
+                        self.player_message(m);
                     }
                 }
             }
+            if self.leave {
+                return;
+            }
+        }
+        if self.is_server() && now.wrapping_sub(self.last_pings) > 2000 {
+            self.last_pings = now;
+            self.refresh_pings();
         }
     }
 
-    fn handle_disconnected(&mut self, c: ConnId, reason: &str) {
-        if self.is_server() {
-            let w = self.world.as_mut().unwrap();
-            if let Some(Net::Server(s)) = w.net.as_mut() {
-                s.drop_connection(c);
+    /// (host) Everybody's ping, to everybody (when it changed much).
+    fn refresh_pings(&mut self) {
+        let mut changed = Vec::new();
+        let conns: Vec<(Pid, ConnId)> = self.members.values().filter_map(|m| m.conn.map(|c| (m.id, c))).collect();
+        for (id, c) in conns {
+            let Some(p) = self.server().and_then(|s| s.get(c)).and_then(|conn| conn.ping()) else { continue };
+            let m = self.members.get_mut(&id).unwrap();
+            let p = p.min(9999) as u16;
+            if (p as i32 - m.ping as i32).abs() >= 5 {
+                m.ping = p;
+                changed.push(id);
             }
-            let ids: Vec<Pid> = w.players.values().filter(|p| p.connection == Some(c)).map(|p| p.id).collect();
-            for id in ids {
-                let p = w.players.get_mut(&id).unwrap();
-                p.connection = None;
-                p.loading = false;
-                if p.kind == PlayerKind::Human {
-                    p.kind = PlayerKind::Ai;
-                    let name = p.name.clone();
-                    println!("{} left the game ({}) - the AI takes over", name, reason);
-                    w.notice(&format!("{} left the game - the AI takes over", name));
-                    ai::setup(w, id);
-                }
-            }
-        } else if self.disconnected_at.is_none() {
-            self.disconnected_at = Some(clock::now());
-            println!("Lost the connection to the server: {}", reason);
-            if let Some(w) = self.world.as_mut() {
-                w.notice("Lost the connection to the server");
-            }
-            // shown in the menu afterwards
-            self.error = Some(format!("Lost the connection to the server: {}", reason));
+        }
+        for id in changed {
+            self.send_member(id);
         }
     }
 
-    fn client_message(&mut self, m: Msg) {
-        if let Msg::Mapname { mapname } = &m {
-            if self.world.is_none() {
-                if let Err(e) = self.load_data(mapname) {
-                    self.error = Some(format!("Could not load the map '{}': {}", mapname, e));
-                    self.running = false;
-                    self.lobbying = false;
-                }
-                self.loadout = settings::loadout(mapname);
+    /// (host) Tell everybody how a lobby member is.
+    pub(crate) fn send_member(&mut self, id: Pid) {
+        if let Some(m) = self.members.get(&id) {
+            let msg = Msg::LobbyPlayer { player_id: id, name: m.name.clone(), color: m.color, state: m.state as u8, ping: m.ping };
+            self.broadcast(msg);
+        }
+    }
+
+    /// A line in the chat (the match's, in a match).
+    pub(crate) fn lobby_notice(&mut self, text: &str) {
+        let now = clock::now();
+        let log = match self.world.as_mut().filter(|_| self.phase != Phase::Lobby) {
+            Some(w) => &mut w.messages,
+            None => &mut self.log,
+        };
+        chat::push(log, Message::notice(now, text));
+    }
+
+    fn disconnected(&mut self, c: ConnId, reason: &str) {
+        if !self.is_server() {
+            if !self.leave {
+                println!("Lost the connection to the host: {}", reason);
+                self.error = Some(format!("Lost the connection to the host: {}", reason));
+                self.leave = true;
+                self.running = false;
             }
             return;
         }
-        if let Msg::GameStart = m {
-            self.lobbying = false;
-            return;
+        self.pending.retain(|p| p.0 != c);
+        if let Some(s) = self.server() {
+            s.drop_connection(c);
         }
+        let Some(id) = self.members.values().find(|m| m.conn == Some(c)).map(|m| m.id) else { return };
+        let m = self.members.remove(&id).unwrap();
+        println!("{} left ({})", m.name, reason);
+        self.broadcast(Msg::LobbyLeft { player_id: id });
+        if self.in_match() {
+            self.ai_takes_over(c, "left the game");
+        } else {
+            self.lobby_notice(&format!("{} left", m.name));
+        }
+    }
+
+    /// (host) The player on `c` is gone from the match: the AI plays on.
+    fn ai_takes_over(&mut self, c: ConnId, why: &str) {
         let Some(w) = self.world.as_mut() else { return };
-        if let Msg::WhoYouAre { player_id } = m {
-            if w.players.contains_key(&player_id) {
-                w.me = Some(player_id);
-                look_at_starting_igloo(w);
-                w.send(Msg::ClientFinishedLoading { player_id });
-                if let Some(n) = self.loadout {
-                    w.send(Msg::Loadout { building_id: 0xffff, snowballers: n });
-                }
+        let ids: Vec<Pid> = w.players.values().filter(|p| p.connection == Some(c)).map(|p| p.id).collect();
+        for id in ids {
+            let p = w.players.get_mut(&id).unwrap();
+            p.connection = None;
+            p.loading = false;
+            if p.kind == PlayerKind::Human {
+                p.kind = PlayerKind::Ai;
+                let name = p.name.clone();
+                w.notice(&format!("{} {} - the computer plays on for them", name, why));
+                ai::setup(w, id);
+            }
+        }
+    }
+
+    /// (host) A message from the connection `c`.
+    fn host_message(&mut self, m: Msg, c: ConnId) {
+        if let Msg::Hello { protocol, version, name } = m {
+            if self.pending.iter().any(|p| p.0 == c) {
+                self.pending.retain(|p| p.0 != c);
+                self.welcome(c, protocol, &version, &name);
             }
             return;
         }
-        client_message(w, m);
+        // (nothing counts before the hello)
+        let Some(id) = self.members.values().find(|mb| mb.conn == Some(c)).map(|mb| mb.id) else { return };
+        match m {
+            Msg::Bye { reason } => self.disconnected(c, &reason),
+            Msg::Loadout { snowballers, .. } => {
+                self.members.get_mut(&id).unwrap().loadout = Some(snowballers);
+                if let Some(w) = self.world.as_mut().filter(|w| !w.started) {
+                    if let Some(p) = w.players.get_mut(&id) {
+                        p.loadout = Some(snowballers);
+                    }
+                }
+            }
+            Msg::ChatMessage { msg, to_id, .. } => {
+                let to = (to_id != 0xffff).then_some(to_id);
+                self.relay_chat(&msg, id, to, Some(c));
+            }
+            Msg::MatchJoin => {
+                if self.in_match() && self.members[&id].state == MemberState::Lobby {
+                    let map = self.mapname.clone();
+                    self.send_to(c, Msg::MatchLoad { mapname: map });
+                    self.members.get_mut(&id).unwrap().state = MemberState::Loading;
+                    self.send_member(id);
+                }
+            }
+            Msg::MatchLeave => {
+                if self.in_match() {
+                    self.ai_takes_over(c, "left the match");
+                }
+                self.members.get_mut(&id).unwrap().state = MemberState::Lobby;
+                self.send_member(id);
+            }
+            Msg::ClientFinishedLoading { .. } => {
+                if self.in_match() && self.members[&id].state != MemberState::Lobby {
+                    self.enter_match(c, id);
+                }
+            }
+            m => {
+                if self.in_match() && self.members[&id].state == MemberState::Playing {
+                    server_message(self.world.as_mut().unwrap(), m, c);
+                }
+            }
+        }
+    }
+
+    /// (host) Somebody says hello: let them in (or say why not).
+    fn welcome(&mut self, c: ConnId, protocol: u16, version: &str, name: &str) {
+        let refuse = |g: &mut Game, reason: String| {
+            println!("Refused a player: {}", reason);
+            if let Some(s) = g.server() {
+                if let Some(conn) = s.get(c) {
+                    conn.close_with(&Msg::Refused { reason });
+                }
+            }
+        };
+        if protocol != net::PROTOCOL {
+            let r = format!("you have Snowballz {} and the host has {}: both need the same version", version, crashlog::version());
+            refuse(self, r);
+            return;
+        }
+        if self.members.len() >= MAX_MEMBERS {
+            refuse(self, format!("the lobby is full ({} players)", MAX_MEMBERS));
+            return;
+        }
+        // a name nobody has
+        let base: String = name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
+        let base = if base.is_empty() { "Snowballer".to_string() } else { base };
+        let mut name = base.clone();
+        let mut k = 1;
+        while self.members.values().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+            k += 1;
+            name = format!("{}{}", base, k);
+        }
+        // their old id when they come back to a match they left (they get
+        // their igloo back), else a new one
+        let back = self.world.as_ref().filter(|_| self.in_match()).and_then(|w| {
+            w.players.values().find(|p| p.name == name && p.kind == PlayerKind::Ai && p.id < FIRST_AI_ID && !self.members.contains_key(&p.id)).map(|p| (p.id, p.color))
+        });
+        let (id, color) = match back {
+            Some(b) => b,
+            None => {
+                let id = (2..FIRST_AI_ID).find(|i| !self.members.contains_key(i) && !self.world.as_ref().is_some_and(|w| w.players.contains_key(i))).unwrap_or(FIRST_AI_ID - 1);
+                let taken: Vec<[u8; 3]> = self.members.values().map(|m| m.color).collect();
+                (id, free_color(taken, &mut crate::rng::Rng::from_time()))
+            }
+        };
+        if let Some(s) = self.server() {
+            s.join(c);
+        }
+        self.send_to(c, Msg::Welcome { player_id: id });
+        self.members.insert(id, Member { id, name: name.clone(), color, conn: Some(c), state: MemberState::Lobby, ping: 0, loadout: None });
+        // what the lobby looks like
+        let roster: Vec<Msg> = self.members.values().map(|m| Msg::LobbyPlayer { player_id: m.id, name: m.name.clone(), color: m.color, state: m.state as u8, ping: m.ping }).collect();
+        for r in roster {
+            self.send_to(c, r);
+        }
+        let map = self.mapname.clone();
+        self.send_to(c, Msg::LobbyMap { mapname: map.clone() });
+        self.send_member(id);
+        println!("{} joined the lobby", name);
+        self.lobby_notice(&format!("{} joined", name));
+        // a match runs: straight in
+        if self.in_match() {
+            self.send_to(c, Msg::MatchLoad { mapname: map });
+            self.members.get_mut(&id).unwrap().state = MemberState::Loading;
+            self.send_member(id);
+        }
+    }
+
+    /// (host) A player has loaded the match: their igloo (or back their
+    /// old one), and the match as it stands.
+    fn enter_match(&mut self, c: ConnId, id: Pid) {
+        let (name, color) = (self.members[&id].name.clone(), self.members[&id].color);
+        let w = self.world.as_mut().unwrap();
+        let player = match w.players.get_mut(&id) {
+            Some(p) => {
+                p.kind = PlayerKind::Human;
+                p.connection = Some(c);
+                p.loading = false;
+                Some(id)
+            }
+            None => add_player(w, id, &name, color).inspect(|&p| {
+                let pl = w.players.get_mut(&p).unwrap();
+                pl.connection = Some(c);
+                pl.loading = false;
+            }),
+        };
+        if player.is_none() {
+            w.notice(&format!("{} watches: every igloo is taken", name));
+        } else if w.started {
+            w.notice(&format!("{} joined the match", name));
+        }
+        send_match_state(w, c, player);
+        w.send(Msg::ClientFinishedLoading { player_id: id });
+        self.members.get_mut(&id).unwrap().state = MemberState::Playing;
+        self.send_member(id);
+    }
+
+    /// Show a chat line here and pass it on (host).
+    pub(crate) fn relay_chat(&mut self, msg: &str, from: Pid, to: Option<Pid>, except: Option<ConnId>) {
+        if to.is_some_and(|t| !self.members.contains_key(&t) && !self.world.as_ref().is_some_and(|w| w.players.contains_key(&t))) {
+            return;
+        }
+        self.show_chat(msg, from, to);
+        let m = Msg::ChatMessage { msg: msg.to_string(), from_id: from, to_id: to.unwrap_or(0xffff) };
+        match to {
+            Some(t) => {
+                if let Some(c) = self.members.get(&t).and_then(|m| m.conn) {
+                    self.send_to(c, m);
+                }
+            }
+            None => {
+                let ex: Vec<ConnId> = except.into_iter().collect();
+                if let Some(s) = self.server() {
+                    s.send(&m, None, &ex);
+                }
+            }
+        }
+    }
+
+    /// Show a chat line here (in the match's chat when the sender plays).
+    pub(crate) fn show_chat(&mut self, msg: &str, from: Pid, to: Option<Pid>) {
+        use crate::chat::Kind;
+        let in_match = self.in_match();
+        if let Some(w) = self.world.as_mut().filter(|_| in_match) {
+            if w.players.contains_key(&from) {
+                w.display_chat(msg, from, to);
+                return;
+            }
+        }
+        let Some(sender) = self.members.get(&from) else { return };
+        let (name, color) = (sender.name.clone(), sender.glcolor());
+        let me = self.me;
+        let now = clock::now();
+        let line = match to {
+            None => Message::chat(now, Kind::Say, &name, msg, color),
+            Some(t) if t == me => {
+                self.chat.last_received_from = name.clone();
+                Message::chat(now, Kind::WhisperFrom, &name, msg, color)
+            }
+            Some(t) if from == me => {
+                let Some(tm) = self.members.get(&t) else { return };
+                Message::chat(now, Kind::WhisperTo, &tm.name.clone(), msg, tm.glcolor())
+            }
+            Some(_) => return,
+        };
+        let log = match self.world.as_mut().filter(|_| in_match) {
+            Some(w) => &mut w.messages,
+            None => &mut self.log,
+        };
+        chat::push(log, line);
+    }
+
+    /// I typed a line in the lobby: "text" or ">name text".
+    pub(crate) fn lobby_say(&mut self, line: &str) {
+        let (to, text) = match line.strip_prefix('>') {
+            Some(rest) => {
+                let mut it = rest.splitn(2, ' ');
+                let name = it.next().unwrap_or("");
+                let Some(t) = self.members.values().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.id) else {
+                    self.lobby_notice(&format!("Nobody called '{}' is here", name));
+                    return;
+                };
+                (Some(t), it.next().unwrap_or("").trim().to_string())
+            }
+            None => (None, line.to_string()),
+        };
+        if text.is_empty() {
+            return;
+        }
+        let me = self.me;
+        if self.is_server() {
+            self.relay_chat(&text, me, to, None);
+        } else {
+            self.show_chat(&text, me, to);
+            self.broadcast(Msg::ChatMessage { msg: text, from_id: me, to_id: to.unwrap_or(0xffff) });
+        }
+    }
+
+    /// (player) A message from the host.
+    fn player_message(&mut self, m: Msg) {
+        match m {
+            Msg::Bye { reason } => {
+                self.error = Some(reason);
+                self.leave = true;
+                self.running = false;
+            }
+            Msg::LobbyPlayer { player_id, name, color, state, ping } => {
+                let state = MemberState::from_u8(state);
+                let new = !self.members.contains_key(&player_id);
+                let e = self.members.entry(player_id).or_insert(Member { id: player_id, name: name.clone(), color, conn: None, state, ping, loadout: None });
+                e.name = name.clone();
+                e.color = color;
+                e.state = state;
+                e.ping = ping;
+                // (not for those already here when I came in)
+                if new && player_id != self.me && sdl::ticks().wrapping_sub(self.opened) > 2000 {
+                    self.lobby_notice(&format!("{} joined", name));
+                }
+            }
+            Msg::LobbyLeft { player_id } => {
+                if let Some(m) = self.members.remove(&player_id) {
+                    self.lobby_notice(&format!("{} left", m.name));
+                }
+            }
+            Msg::LobbyMap { mapname } => {
+                if mapname != self.mapname {
+                    self.mapname = mapname;
+                    self.loadout = settings::loadout(&self.mapname);
+                    if let Some(n) = self.loadout {
+                        self.broadcast(Msg::Loadout { building_id: 0xffff, snowballers: n });
+                    }
+                }
+            }
+            Msg::MatchLoad { mapname } => {
+                if self.world.is_none() {
+                    self.client_load(&mapname);
+                }
+            }
+            Msg::MatchEnd => {
+                if self.in_match() {
+                    self.running = false;
+                    if self.phase == Phase::Waiting {
+                        self.back_to_lobby();
+                    }
+                }
+            }
+            Msg::GameStart => {
+                if self.phase == Phase::Waiting {
+                    println!("The match starts");
+                    self.phase = Phase::Playing;
+                }
+            }
+            Msg::ChatMessage { msg, from_id, to_id } => {
+                let to = (to_id != 0xffff).then_some(to_id);
+                self.show_chat(&msg, from_id, to);
+            }
+            Msg::WhoYouAre { player_id } => {
+                if let Some(w) = self.world.as_mut() {
+                    if w.players.contains_key(&player_id) {
+                        w.me = Some(player_id);
+                        look_at_starting_igloo(w);
+                    }
+                }
+            }
+            m => {
+                if let Some(w) = self.world.as_mut() {
+                    client_message(w, m);
+                }
+            }
+        }
     }
 }
 
 /// One status line for tests.
-/// Split `text` into lines no wider than `width` pixels.
-fn wrap(font: &Font, text: &str, width: i32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for word in text.split(' ') {
-        let candidate = if cur.is_empty() { word.to_string() } else { format!("{} {}", cur, word) };
-        if !cur.is_empty() && font.size_of(&candidate).0 > width {
-            lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
-        } else {
-            cur = candidate;
-        }
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    lines
-}
-
 fn stats_line(w: &World) -> String {
     let mut parts = Vec::new();
     for p in w.players.values() {
@@ -1084,7 +1536,9 @@ fn stats_line(w: &World) -> String {
             None => "-",
         };
         let storage: i32 = w.buildings.iter().filter(|b| b.player == Some(p.id)).map(|b| b.storage[1]).sum();
-        parts.push(format!("{}[{}]:igloos={},units={}({}sb/{}wk),crystal={},{}", p.name, p.id, regions, units, sb, units - sb, storage, v));
+        let snow: i32 = w.buildings.iter().filter(|b| b.player == Some(p.id)).map(|b| b.storage[2]).sum();
+        let walls = w.walls.iter().filter(|s| s.alive && s.builder == Some(p.id)).count();
+        parts.push(format!("{}[{}]:igloos={},units={}({}sb/{}wk),crystal={},snow={},walls={},{}", p.name, p.id, regions, units, sb, units - sb, storage, snow, walls, v));
     }
     let frozen = w.units.iter().filter(|u| u.state == State::Frozen).count();
     let inside = w.units.iter().filter(|u| u.state == State::InBuilding).count();
@@ -1107,7 +1561,8 @@ fn stats_line(w: &World) -> String {
     let my_workers = mine.iter().filter(|&&u| w.units[u].kind == UnitKind::Worker).count();
     let my_pending = mine.iter().filter(|&&u| w.units[u].switch_pending).count();
     let my_fish: i32 = (0..w.buildings.len()).filter(|&b| w.buildings[b].player == w.me).map(|b| w.num_storage(b, crate::world::ResKind::Fish)).sum();
-    format!("mine: workers={} snowballers={} pending={} fish={} || me={} frozen={} inside={} cold={} snowballs={} held=[{}] dmos_shown={} | {} | powerups {}", my_workers, mine.len() - my_workers, my_pending, my_fish, me, frozen, inside, cold, w.snowballs.len(), held.join(" "), dmos, parts.join(" "), crate::plugins::summary(w))
+    let walls = w.walls.iter().filter(|s| s.built()).count();
+    format!("mine: workers={} snowballers={} pending={} fish={} || me={} frozen={} inside={} cold={} snowballs={} walls={} held=[{}] dmos_shown={} | {} | powerups {}", my_workers, mine.len() - my_workers, my_pending, my_fish, me, frozen, inside, cold, w.snowballs.len(), walls, held.join(" "), dmos, parts.join(" "), crate::plugins::summary(w))
 }
 
 /// Team colours: every player gets one of these at random (not the colour
@@ -1127,55 +1582,48 @@ const TEAM_COLORS: [[u8; 3]; 12] = [
     [130, 130, 30],  // olive
 ];
 
-/// A team colour nobody in the match has yet.
-fn random_team_color(w: &mut World, region_color: [u8; 3]) -> [u8; 3] {
-    let free: Vec<[u8; 3]> = TEAM_COLORS.iter().copied().filter(|c| !w.players.values().any(|p| p.color == *c)).collect();
-    if free.is_empty() {
-        return region_color;
-    }
-    free[w.rng.randint(0, free.len() as i32 - 1) as usize]
+/// A team colour nobody of `taken` has yet (any one if all are taken).
+fn free_color(taken: Vec<[u8; 3]>, rng: &mut crate::rng::Rng) -> [u8; 3] {
+    let free: Vec<[u8; 3]> = TEAM_COLORS.iter().copied().filter(|c| !taken.contains(c)).collect();
+    let from = if free.is_empty() { TEAM_COLORS.to_vec() } else { free };
+    from[rng.randint(0, from.len() as i32 - 1) as usize]
 }
 
-fn new_player_id(w: &World) -> Pid {
-    let mut id = 1;
+/// A computer player's id (`FIRST_AI_ID` and up).
+fn new_ai_id(w: &World) -> Pid {
+    let mut id = FIRST_AI_ID;
     while w.players.contains_key(&id) {
         id += 1;
     }
     id
 }
 
-/// A human player joins: give them the igloo of `color`, or any free one
-/// (or one played by the AI - never another human's).
-pub fn add_player(w: &mut World, name: &str, color: Option<[u8; 3]>) -> Option<Pid> {
-    let ri = match color.and_then(|c| w.regions.iter().position(|r| r.color == c)) {
-        Some(ri) => ri,
-        None => {
-            let mut idx: Vec<usize> = (0..w.regions.len()).collect();
-            w.rng.shuffle(&mut idx);
-            idx.into_iter().find(|&ri| {
-                let r = &w.regions[ri];
-                r.igloo.is_some() && r.player.map(|p| w.players.get(&p).map(|p| p.kind == PlayerKind::Ai).unwrap_or(true)).unwrap_or(true)
-            })?
-        }
-    };
-    if let Some(old) = w.regions[ri].player {
-        if !w.is_alive(old) {
-            w.players.remove(&old);
-        }
-    }
-    let rc = w.regions[ri].color;
-    let color = random_team_color(w, rc);
-    let id = new_player_id(w);
+/// A human player `id` joins: give them a free igloo, or one played by the
+/// computer (never another human's).
+pub fn add_player(w: &mut World, id: Pid, name: &str, color: [u8; 3]) -> Option<Pid> {
+    let mut idx: Vec<usize> = (0..w.regions.len()).collect();
+    w.rng.shuffle(&mut idx);
+    let ri = idx.into_iter().find(|&ri| {
+        let r = &w.regions[ri];
+        r.igloo.is_some() && r.player.map(|p| w.players.get(&p).map(|p| p.kind == PlayerKind::Ai && p.id >= FIRST_AI_ID).unwrap_or(true)).unwrap_or(true)
+    })?;
+    let old = w.regions[ri].player;
     let mut p = Player::new(id, name, PlayerKind::Human, color);
     p.loading = true;
     w.players.insert(id, p);
     w.send(Msg::NewPlayer { player_id: id, name: name.to_string(), color, loading: true });
     w.set_region_player(ri, Some(id));
+    // (a computer player left without igloos is gone)
+    if let Some(o) = old {
+        if !w.is_alive(o) {
+            w.players.remove(&o);
+        }
+    }
     Some(id)
 }
 
 /// At the start: give every player's igloo the penguins they chose, and
-/// tell the clients (server / single player).
+/// tell the players (host / single player).
 fn apply_loadouts(w: &mut World) {
     let chosen: Vec<(Pid, u16)> = w.players.values().filter_map(|p| p.loadout.map(|n| (p.id, n))).collect();
     for (pid, n) in chosen {
@@ -1194,10 +1642,10 @@ pub fn add_map_players(w: &mut World) {
         if w.regions[ri].player.is_some() || w.regions[ri].igloo.is_none() {
             continue;
         }
-        let id = new_player_id(w);
+        let id = new_ai_id(w);
         let name = format!("ai{}", w.players.len());
-        let rc = w.regions[ri].color;
-        let color = random_team_color(w, rc);
+        let taken: Vec<[u8; 3]> = w.players.values().map(|p| p.color).collect();
+        let color = free_color(taken, &mut w.rng);
         let mut pl = Player::new(id, &name, PlayerKind::Ai, color);
         pl.ai_level = ai::default_level();
         w.players.insert(id, pl);
@@ -1247,7 +1695,7 @@ fn test_look(w: &mut World) {
     ctrl::look_at(w, f[0] * (w.size.0 * 32) as f64, f[1] * (w.size.1 * 32) as f64);
 }
 
-/// The units of a client's order that really belong to that client.
+/// The units of a player's order that really belong to that player.
 fn units_of_sender(w: &World, ids: &[u16], c: ConnId) -> Vec<usize> {
     ids.iter()
         .map(|&i| i as usize)
@@ -1256,140 +1704,116 @@ fn units_of_sender(w: &World, ids: &[u16], c: ConnId) -> Vec<usize> {
         .collect()
 }
 
+/// (host) The whole match as it stands, for a player who has just loaded
+/// it (`player`: their id in it; None: they watch).
+fn send_match_state(w: &mut World, c: ConnId, player: Option<Pid>) {
+    let mut out: Vec<Msg> = Vec::new();
+    for p in w.players.values() {
+        out.push(Msg::NewPlayer { player_id: p.id, name: p.name.clone(), color: p.color, loading: p.loading });
+    }
+    for (i, b) in w.buildings.iter().enumerate() {
+        if let Some(p) = b.player {
+            out.push(Msg::BuildingOwner { building_id: i as u16, player_id: p });
+        }
+        if let Some(n) = b.loadout {
+            out.push(Msg::Loadout { building_id: i as u16, snowballers: n });
+        }
+        out.push(Msg::BuildingStorage { building_id: i as u16, fish: net::clamp_i16(b.storage[0] as f64), crystal: net::clamp_i16(b.storage[1] as f64), snow: net::clamp_i16(b.storage[2] as f64) });
+        if b.jeopardy {
+            out.push(crate::world::siege_msg(i, b, w.now()));
+        }
+    }
+    if let Some(p) = player {
+        out.push(Msg::WhoYouAre { player_id: p });
+    }
+    for (i, d) in w.dmos.iter().enumerate() {
+        out.push(Msg::CreateDmo {
+            dmo_id: i as u16,
+            image_name: d.image_name.clone(),
+            position: (d.position.0 as u16, d.position.1 as u16),
+            obstruction: d.obstruction,
+            hidden: d.hidden,
+            minimapimage: d.minimapimage.clone().unwrap_or_default(),
+        });
+    }
+    for r in &w.resources {
+        if r.kind.gatherable() {
+            let t = &w.tiles[r.tile];
+            out.push(Msg::ResourceQuantity { tx: t.x as i16, ty: t.y as i16, q: net::clamp_i16(r.quantity as f64) });
+        }
+    }
+    for (i, u) in w.units.iter().enumerate() {
+        out.push(Msg::UnitSnapshot {
+            unit_id: i as u16,
+            x: u.x as i16,
+            y: u.y as i16,
+            dir_x: u.direction.0 as i8,
+            dir_y: u.direction.1 as i8,
+            state_id: u.state.index(),
+            holding_id: ResKind::holding_id(u.holding),
+            warmth: net::clamp_i16(u.warmth as f64),
+            igloo: u.igloo as u16,
+            snowballer: u.kind == UnitKind::Snowballer,
+            snowballs: net::clamp_i16(u.snowballs as f64),
+        });
+        for e in &u.emblems {
+            out.push(Msg::UnitAddEmblem { unit_id: i as u16, image_name: e.image_name.clone(), animate: e.animate, offset: (e.offset.0 as i16, e.offset.1 as i16) });
+        }
+    }
+    for p in w.players.values() {
+        if p.victory.is_some() {
+            out.push(Msg::PlayerVictory { player_id: p.id, victory: p.victory });
+        }
+    }
+    for m in out {
+        w.send_to(m, &[c], &[]);
+    }
+    if let Some(ms) = crate::plugins::next_drop_in(w) {
+        crate::plugins::announce(w, ms, false, Some(c));
+    }
+    crate::alliance::send_state_to(w, c);
+    crate::wall::send_state_to(w, c);
+    crate::ai::send_levels_to(w, c);
+    // (a match that already runs: straight in)
+    if w.started {
+        w.send_to(Msg::GameStart, &[c], &[]);
+    }
+}
+
+/// (host) A match message from a player.
 fn server_message(w: &mut World, m: Msg, c: ConnId) {
     match m {
-        Msg::NewPlayer { name, color, loading, .. } => {
-            // a client asks to join: find a name nobody has
-            let mut n = name.clone();
-            let mut k = 0;
-            while w.players.values().any(|p| p.name == n) {
-                k += 1;
-                n = format!("{}{}", name, k);
-            }
-            let Some(id) = add_player(w, &n, Some(color)) else {
-                println!("A player tried to join, but every igloo is taken.");
-                w.notice(&format!("{} could not join: the game is full", n));
-                if let Some(Net::Server(s)) = w.net.as_mut() {
-                    if let Some(conn) = s.get(c) {
-                        conn.close();
-                    }
-                }
-                return;
-            };
-            {
-                let p = w.players.get_mut(&id).unwrap();
-                p.loading = loading;
-                p.connection = Some(c);
-            }
-            // tell the client about all players, igloo owners, who they are
-            // and the power-ups
-            let players: Vec<Msg> = w
-                .players
-                .values()
-                .map(|p| Msg::NewPlayer { player_id: p.id, name: p.name.clone(), color: p.color, loading: p.loading })
-                .collect();
-            for pm in players {
-                w.send_to(pm, &[c], &[]);
-            }
-            let owners: Vec<Msg> = w
-                .buildings
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.player.map(|p| Msg::BuildingOwner { building_id: i as u16, player_id: p }))
-                .collect();
-            for om in owners {
-                w.send_to(om, &[c], &[]);
-            }
-            let loadouts: Vec<Msg> = w
-                .buildings
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.loadout.map(|n| Msg::Loadout { building_id: i as u16, snowballers: n }))
-                .collect();
-            for lm in loadouts {
-                w.send_to(lm, &[c], &[]);
-            }
-            w.send_to(Msg::WhoYouAre { player_id: id }, &[c], &[]);
-            let dmos: Vec<Msg> = w
-                .dmos
-                .iter()
-                .enumerate()
-                .map(|(i, d)| Msg::CreateDmo {
-                    dmo_id: i as u16,
-                    image_name: d.image_name.clone(),
-                    position: (d.position.0 as u16, d.position.1 as u16),
-                    obstruction: d.obstruction,
-                    hidden: d.hidden,
-                    minimapimage: d.minimapimage.clone().unwrap_or_default(),
-                })
-                .collect();
-            for dm in dmos {
-                w.send_to(dm, &[c], &[]);
-            }
-            if let Some(ms) = crate::plugins::next_drop_in(w) {
-                crate::plugins::announce(w, ms, false, Some(c));
-            }
-            crate::alliance::send_state_to(w, c);
-            crate::wall::send_state_to(w, c);
-            crate::ai::send_levels_to(w, c);
-            // joining a match that already runs: straight into the game
-            // (the Python version left such players waiting in the lobby)
-            if w.started {
-                w.send_to(Msg::GameStart, &[c], &[]);
-            }
-        }
-        Msg::ClientFinishedLoading { player_id } => {
-            if let Some(p) = w.players.get_mut(&player_id) {
-                p.loading = false;
-                w.send(Msg::ClientFinishedLoading { player_id });
-            }
-        }
-        Msg::Loadout { snowballers, .. } => {
-            // only before the match starts, and only for the sender's player
-            if !w.started {
-                for p in w.players.values_mut().filter(|p| p.connection == Some(c)) {
-                    p.loadout = Some(snowballers);
-                }
-            }
-        }
         Msg::SetJob { pos, run_mode, unit_ids } => {
             let pos = (pos.0 as i32, pos.1 as i32);
             if w.tile_index(pos.0, pos.1).is_none() {
                 return;
             }
             let us = units_of_sender(w, &unit_ids, c);
-            let n = us.len();
-            for u in us {
-                unit::set_job(w, u, pos, run_mode, n);
-            }
+            crate::formation::order(w, &us, pos, run_mode);
         }
         Msg::DisbanUnits { unit_ids } => {
             for u in units_of_sender(w, &unit_ids, c) {
                 unit::disban(w, u);
             }
         }
-        Msg::ChatMessage { msg, from_id, to_id } => {
+        Msg::Control { text } => {
             let sender = w.players.iter().find(|(_, p)| p.connection == Some(c)).map(|(&id, _)| id);
-            if crate::plugins::hidden_request(w, &msg, from_id, sender) {
-                return;
-            }
-            let Some(from) = w.players.get(&from_id) else { return };
-            if from.connection == Some(c) {
-                let to = if to_id == 0xffff { None } else { Some(to_id) };
-                if to.map(|t| w.players.contains_key(&t)).unwrap_or(true) {
-                    w.send_chat(&msg, from_id, to);
-                }
-            }
+            crate::plugins::host_control(w, &text, sender);
         }
         _ => {}
     }
 }
 
+/// (player) A match message from the host.
 fn client_message(w: &mut World, m: Msg) {
     match m {
         Msg::NewPlayer { player_id, name, color, loading } => {
             let mut p = Player::new(player_id, &name, PlayerKind::Human, color);
             p.loading = loading;
+            if let Some(old) = w.players.get(&player_id) {
+                p.ai_level = old.ai_level;
+                p.victory = old.victory;
+            }
             w.players.insert(player_id, p);
         }
         Msg::ClientFinishedLoading { player_id } => {
@@ -1399,20 +1823,15 @@ fn client_message(w: &mut World, m: Msg) {
         }
         Msg::Loadout { building_id, snowballers } => w.apply_loadout(building_id as usize, snowballers),
         Msg::CreateDmo { dmo_id, image_name, position, obstruction, hidden, minimapimage } => {
-            if dmo_id as usize == w.dmos.len() {
-                let mm = if minimapimage.is_empty() { None } else { Some(minimapimage) };
-                w.dmos.push(Dmo::new(&image_name, (position.0 as i32, position.1 as i32), hidden, obstruction, mm, false));
+            let mm = if minimapimage.is_empty() { None } else { Some(minimapimage) };
+            let d = Dmo::new(&image_name, (position.0 as i32, position.1 as i32), hidden, obstruction, mm, false);
+            match (dmo_id as usize).cmp(&w.dmos.len()) {
+                std::cmp::Ordering::Equal => w.dmos.push(d),
+                std::cmp::Ordering::Less => w.dmos[dmo_id as usize] = d,
+                std::cmp::Ordering::Greater => {}
             }
         }
-        Msg::ChatMessage { msg, from_id, to_id } => {
-            if crate::plugins::timer_message(w, &msg, from_id) {
-                return;
-            }
-            if w.players.contains_key(&from_id) {
-                let to = if to_id == 0xffff { None } else { Some(to_id).filter(|t| w.players.contains_key(t)) };
-                w.display_chat(&msg, from_id, to);
-            }
-        }
+        Msg::Control { text } => crate::plugins::client_control(w, &text),
         Msg::ResourceQuantity { tx, ty, q } => {
             if let Some(r) = w.tile(tx as i32, ty as i32).and_then(|t| t.resource) {
                 w.resources[r].quantity = q as i32;
@@ -1422,6 +1841,23 @@ fn client_message(w: &mut World, m: Msg) {
             let ui = unit_id as usize;
             if ui < w.units.len() && w.tile_index(x as i32, y as i32).is_some() {
                 unit::handle_position(w, ui, x as i32, y as i32, (dir_x as i32, dir_y as i32), State::from_index(state_id), ResKind::from_holding_id(holding_id));
+            }
+        }
+        Msg::UnitSnapshot { unit_id, x, y, dir_x, dir_y, state_id, holding_id, warmth, igloo, snowballer, snowballs } => {
+            let ui = unit_id as usize;
+            if ui < w.units.len() && w.tile_index(x as i32, y as i32).is_some() && (igloo as usize) < w.buildings.len() {
+                let kind = if snowballer { UnitKind::Snowballer } else { UnitKind::Worker };
+                let snap = unit::Snapshot {
+                    pos: (x as i32, y as i32),
+                    dir: (dir_x as i32, dir_y as i32),
+                    state: State::from_index(state_id),
+                    holding: ResKind::from_holding_id(holding_id),
+                    warmth: warmth as i32,
+                    igloo: igloo as usize,
+                    kind,
+                    snowballs: snowballs as i32,
+                };
+                unit::apply_snapshot(w, ui, snap);
             }
         }
         Msg::Snowball { unit_id, .. } => {
@@ -1461,17 +1897,20 @@ fn client_message(w: &mut World, m: Msg) {
                 w.set_region_player(r, Some(player_id));
             }
         }
-        Msg::BuildingJeopardy { building_id, jeopardy, player_taking_over_id } => {
+        Msg::BuildingJeopardy { building_id, jeopardy, player_taking_over_id, progress, rising, counts } => {
             let now = w.now();
             if let Some(b) = w.buildings.get_mut(building_id as usize) {
                 b.jeopardy = jeopardy != 0;
                 b.player_taking_over = Some(player_taking_over_id);
-                b.jeopardy_count = now;
+                b.siege_ms = (progress as u32).min(TAKEOVER_TIME);
+                b.siege_at = now;
+                b.siege_rising = rising;
+                b.siege_counts = counts.chunks_exact(2).map(|c| (c[0], c[1])).collect();
             }
         }
-        Msg::BuildingStorage { building_id, fish, crystal } => {
+        Msg::BuildingStorage { building_id, fish, crystal, snow } => {
             if let Some(b) = w.buildings.get_mut(building_id as usize) {
-                b.storage = [fish as i32, crystal as i32];
+                b.storage = [fish as i32, crystal as i32, snow as i32];
             }
         }
         Msg::DmoHidden { dmo_id, hidden } => {
@@ -1481,7 +1920,6 @@ fn client_message(w: &mut World, m: Msg) {
         }
         Msg::PlayerVictory { player_id, victory } => {
             if let Some(p) = w.players.get_mut(&player_id) {
-                println!("{:?}", victory);
                 p.victory = victory;
             }
         }

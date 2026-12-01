@@ -1,3 +1,47 @@
+## Walls, online play and chat
+
+### Snow walls
+- **Drag and click:** press `B`, drag the wall's line, let go and click the
+  side its front should face. `U` (ice) and the new `T` (take down) work on
+  a box you drag over the wall.
+- **Front and back:** walls belong to no side any more. Snowballs thrown
+  from behind a wall fly over it; thrown from in front, they hit it. Small
+  orange arrows on the ground show which way each wall faces.
+- **Breaching:** snowballers in front of a wall they can't get round knock
+  a hole in it and walk through.
+- **Taking walls down:** workers take wall tiles apart (quickly from
+  behind, slowly from the front), which also frees penguins walled in, and
+  builders no longer stand where the wall would close round them.
+- **Faster building:** a wall tile takes 2 seconds of work. Builders work
+  from behind the wall, stand snug against it and swing their picks, like
+  at a crystal, and a penguin standing on a tile no longer holds the wall
+  up.
+- **Stop (O):** calls off every order and job (gathering, building,
+  chasing).
+- **Calmer penguins:** penguins with nothing to do stay closer to their
+  igloo and stand about now and then instead of wandering all the time.
+  Penguins sent somewhere wander the same way round that spot (never
+  further than their group spreads), and a group no longer shuffles round a
+  crowded spot: who can't get closer stays put.
+
+### Online
+- **The lobby stays open:** after a match everybody comes back to the
+  lobby; the host picks a map and starts the next one. Players can leave a
+  running match for the lobby and join it again.
+- **New lobby screen** in the HUD's frost glass style: players with their
+  ping, the map, your penguins, the addresses to join with, and the chat.
+- **Sturdier connections:** a version check when joining, a dropped
+  connection noticed within 15 seconds, and a player who joins a running
+  match (or comes back to it) sees it exactly as it is.
+- **No more game codes:** the relay server is gone; friends join with the
+  host's address.
+
+### Chat
+- The chat is a frost glass panel at the bottom left, like the rest of the
+  HUD: names in the players' colours, whispers in gold, the history while
+  typing (scroll with the mouse wheel or Page Up / Page Down), and who the
+  line goes to.
+
 ## New graphics
 
 Almost every picture in the game is redrawn from the original Blender files,

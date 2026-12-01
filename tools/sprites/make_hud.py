@@ -6,7 +6,7 @@ can colour them (data/hud/):
   buttons and bars;
 * edge.png: its 1 pixel outline;
 * shadow.png: the soft shadow under a panel (16 wider all round);
-* icons.png: fish, crystal, penguin and warning icons, 24 across each.
+* icons.png: fish, crystal, penguin, warning and snow icons, 24 across each.
 
     python3 tools/sprites/make_hud.py
 
@@ -53,7 +53,7 @@ def shadow():
 
 
 def icons():
-    c = Canvas(96, 24)
+    c = Canvas(120, 24)
     line = lambda d, w=1.0: inside(d - w, 0.6)
     # fish: an outlined body, a tail and an eye
     x0 = 0
@@ -90,6 +90,17 @@ def icons():
     c.paint(line(d, 1.1), WHITE)
     c.paint(line(segment(c, x0 + 12, 9.5, x0 + 12, 14), 1.1), WHITE)
     c.paint(inside(np.hypot(c.x - x0 - 12, c.y - 17.4) - 1.2, 0.6), WHITE)
+    # snow: a snowflake, six arms with a twig on each
+    x0 = 96
+    d = np.full_like(c.a, 99.0)
+    for k in range(6):
+        a = math.pi / 3 * k + math.pi / 2
+        ex, ey = x0 + 12 + 9.5 * math.cos(a), 12 + 9.5 * math.sin(a)
+        d = np.minimum(d, segment(c, x0 + 12, 12, ex, ey))
+        mx, my = x0 + 12 + 6 * math.cos(a), 12 + 6 * math.sin(a)
+        for t in (-0.7, 0.7):
+            d = np.minimum(d, segment(c, mx, my, mx + 3.2 * math.cos(a + t), my + 3.2 * math.sin(a + t)))
+    c.paint(line(d, 0.85), WHITE)
     return c
 
 

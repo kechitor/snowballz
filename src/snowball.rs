@@ -8,6 +8,8 @@ use crate::world::*;
 pub struct Snowball {
     pub end_tile: usize,
     pub start_tile: Option<usize>,
+    /// the tile it was thrown from (walls catch it only from their front)
+    pub from: Option<(i32, i32)>,
     /// the penguin that threw it (server only)
     pub penguin: Option<usize>,
     /// the penguin it was thrown at (server only)
@@ -86,9 +88,9 @@ impl Snowball {
             ex = tx;
             ey = ty;
         }
-        // an enemy wall just in front of the target catches it
+        // a wall just in front of the target, facing the thrower, catches it
         let mut sharp = sharp;
-        if let Some(wi) = crate::wall::cover(w, (px, py), (ex, ey), w.igloo_player(ui)) {
+        if let Some(wi) = crate::wall::cover(w, (px, py), (ex, ey)) {
             ex = w.walls[wi].x;
             ey = w.walls[wi].y;
             sharp = false;
@@ -130,6 +132,7 @@ impl Snowball {
         Snowball {
             end_tile,
             start_tile,
+            from: start_tile.map(|t| (w.tiles[t].x, w.tiles[t].y)),
             penguin,
             target: None,
             info: (false, 0, 0, 0),
@@ -258,13 +261,13 @@ pub fn move_snowball(w: &mut World, i: usize) -> bool {
     let mut target_hit = 0;
     let (sx, sy, dx, dy, dist) = (s.x, s.y, s.dist_x, s.dist_y, s.dist);
     let mut hit = 1;
-    // an enemy wall catches it (and loses a bit); snowballs fly over
-    // their own side's walls
-    let thrower = penguin.map(|p| w.igloo_player(p));
-    let on_wall = w.tiles[end_tile].wall.filter(|&i| w.walls[i].built() && thrower.is_none_or(|t| !crate::alliance::friendly(w, w.walls[i].owner, t)));
+    // a wall catches it (and loses a bit) when thrown at its front;
+    // thrown from behind, it flies over
+    let from = s.from;
+    let on_wall = w.tiles[end_tile].wall.filter(|&i| crate::wall::catches(w, i, from));
     if let Some(wi) = on_wall {
         hit = 2;
-        if w.is_server() && thrower.is_some() {
+        if w.is_server() && penguin.is_some() {
             crate::wall::damage(w, wi, 1);
         }
         if unit::throw_log() {

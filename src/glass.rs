@@ -26,6 +26,7 @@ pub enum Icon {
     Crystal = 1,
     Penguin = 2,
     Warning = 3,
+    Snow = 4,
 }
 
 fn piece(name: &str, w: usize) -> Tex {
@@ -85,7 +86,7 @@ pub fn bar(x: f64, top: f64, w: f64, h: f64, frac: f64, color: [f32; 4]) {
 }
 
 pub fn icon(i: Icon, x: f64, top: f64, size: f64, color: [f32; 4]) {
-    let t = piece("icons", 96).sub(i as i32 * 24, 0, 24, 24);
+    let t = piece("icons", 120).sub(i as i32 * 24, 0, 24, 24);
     let sh = gfx::screen_size().1 as f64;
     t.draw(x.round(), (sh - top - size).round(), color, size / 24.0);
 }

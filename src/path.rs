@@ -23,7 +23,7 @@ const DIRS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1)
 pub fn walls_in_the_way(w: &World, a: (i32, i32), b: (i32, i32)) -> bool {
     let (x0, x1) = (a.0.min(b.0) - 3, a.0.max(b.0) + 3);
     let (y0, y1) = (a.1.min(b.1) - 3, a.1.max(b.1) + 3);
-    w.walls.iter().any(|s| s.built() && s.x >= x0 && s.x <= x1 && s.y >= y0 && s.y <= y1)
+    w.walls.iter().any(|s| s.alive && s.work > 0 && s.x >= x0 && s.x <= x1 && s.y >= y0 && s.y <= y1)
 }
 
 /// Does a finished wall tile lie on the straight line from `a` to `b`?
@@ -131,6 +131,7 @@ pub fn step(w: &mut World, ui: usize, goal: (i32, i32)) -> Option<Step> {
     let pos = (w.units[ui].x, w.units[ui].y);
     if pos == goal || !walls_in_the_way(w, pos, goal) {
         w.units[ui].path.clear();
+        w.units[ui].path_blocked = false;
         return None;
     }
     let u = &mut w.units[ui];
@@ -142,6 +143,7 @@ pub fn step(w: &mut World, ui: usize, goal: (i32, i32)) -> Option<Step> {
     if stale {
         let path = find(w, pos, goal);
         let u = &mut w.units[ui];
+        u.path_blocked = path.last().copied().unwrap_or(pos) != goal;
         u.path = path;
         u.path_goal = Some(goal);
         u.path_version = w.wall_version;
@@ -174,7 +176,7 @@ pub fn test_hook(w: &mut World, elapsed: u32) {
             tiles.push((x - 8, wy + k));
             tiles.push((x + 8, wy + k));
         }
-        let n = crate::wall::test_build(w, me, &tiles);
+        let n = crate::wall::test_build(w, me, &tiles, (0, -1));
         let goal = (x, wy + 3);
         GOAL.store(((goal.0 as u32) << 16) | goal.1 as u32, Ordering::Relaxed);
         let n_units = mine.len();

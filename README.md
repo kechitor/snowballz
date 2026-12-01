@@ -9,7 +9,7 @@ About the game
 --------------
 Each player starts with igloos full of penguins. **Snowballers** throw
 snowballs at enemy penguins until they freeze, and take over enemy igloos.
-**Workers** gather fish and crystal and build snow walls. Depending on the
+**Workers** gather fish, crystal and snow and build snow walls. Depending on the
 map, you win by taking every enemy igloo, or by being the first to bring
 home a number of loads of crystal or fish.
 
@@ -54,7 +54,7 @@ Then, in this folder:
     cargo run --release                          # the menu
     cargo run --release -- --single whiteforest  # skip the menu
     cargo run --release -- --server [map]        # host an online game
-    cargo run --release -- --client <code or address>   # join one
+    cargo run --release -- --client <address>    # join one
 
 How to play
 -----------
@@ -113,28 +113,44 @@ Press `P` in a match for the alliances panel: every other player, with an
 * Computer players make and answer offers too, and hold grudges.
 
 ### Snow walls
-Workers build walls out of snow bricks, one 8-tile **section** at a time.
-Select some workers and press `B`: a section's outline follows the mouse
-(green where it fits, red where it doesn't). `R` or the mouse wheel rotates
-it; a click puts it down. Hold `Shift` to place several in a row; right
-click (or `Escape`) stops.
+Workers build walls out of snow bricks, take them down again, and can turn
+them into ice. Walls belong to nobody: what matters is which way they face.
 
-* **Snow brick wall**: free. Each section takes 30 seconds of work, so two
-  workers build it in 15 seconds and three in 10.
-* **Ice wall**: select workers, press `U` and click a finished section of
-  your snow wall. Each section costs 1 crystal and takes 15 seconds of work.
-  Crystal counts towards a crystal map's goal, so ice walls are a trade-off
-  there.
-* A finished wall blocks the way for every penguin, yours too: leave a gap,
-  or take a tile down by right-clicking it while planning with `B`. Walls
-  can't go on trees, ice pinnacles, fish holes or crystal, or near an igloo
-  door.
-* An enemy snowball aimed at a penguin up to 2 tiles behind the wall hits
-  the wall instead. A snow tile takes 8 hits, an ice tile 20. Right-click a
-  battered tile with workers to patch it up. Your own side's snowballs fly
-  over your walls.
-* Snowballers knock down an enemy wall tile that is in their way, or the one
-  you right-click with them selected.
+* **Front and back:** every wall has a front (marked with small orange
+  arrows on the ground) and a back. Snowballs thrown from **behind** a wall
+  fly over it, so penguins behind a wall can attack whoever is in front of
+  it. Snowballs thrown from **in front** at penguins up to 3 tiles behind the
+  wall hit the wall instead.
+* **Breaching:** a finished wall blocks the way for every penguin. Attackers
+  in front of a wall they can't get round knock tiles out of it with
+  snowballs (each tile takes 8 hits, ice 20), then walk through the gap. From
+  behind, snowballs can't break a wall: use workers.
+* **Snow wall (`B`):** select workers, press `B`, **drag** the wall's line on
+  the ground (straight, in 8 directions, up to 32 tiles), let go, then
+  **click on the side the front should face**. Each tile costs 1 snow
+  (paid when planned; tiles taken off before they stand give it back) and
+  takes 2 seconds of work, shared by the workers. Hold `Shift` to place
+  several; right click (or `Escape`) draws the line again / stops. Tiles in
+  the way (trees, pinnacles, fish holes, crystal, snow mounds, igloo doors,
+  other walls) are left out, and so are the tiles you have no snow for.
+* **Snow:** gathered at **snow mounds** (3 x 3 tiles; they never run out):
+  right-click one with workers. Digging takes half the time of fishing or
+  mining crystal, and each trip brings home 5 snow. Maps without mounds get
+  one halfway between each two neighbouring igloos (with an odd number of
+  igloos, the one left over shares another with its nearest neighbour).
+* **Ice wall (`U`):** drag a box over finished snow wall: 1 crystal for every
+  8 tiles, 2 seconds of work a tile. Crystal counts towards a crystal map's
+  goal, so ice walls are a trade-off there.
+* **Take down (`T`):** drag a box over wall tiles and the workers take them
+  apart: 3 seconds a tile from behind, 4 times as long from the front.
+  Planned tiles go at once. This is also how penguins walled in get out.
+* Right-click a wall with workers to build / patch up / finish it; with
+  snowballers, to knock it down (from its front).
+* Builders work from **behind** the wall (waiting for a place there if it
+  is taken), out of reach of what the wall faces. Only when there is no
+  room behind, or the space behind is a gap the walls would close (two
+  layers of wall), do they work from the front. Nobody can step onto a wall tile that
+  is going up, and a penguin standing on one is moved off it.
 
 ### Computer players
 Each computer player has a level: **Easy**, **Normal** or **Hard**. New games
@@ -151,14 +167,15 @@ Controls
 | left drag | select penguins |
 | right click | send the selected penguins there. What you click decides what they do: workers gather from a fish hole / crystal; snowballers chase an enemy penguin and throw at it until it is frozen; any penguin picks up a power-up or enters an igloo |
 | middle click | same, running |
-| right click the same place twice | same, running: they go there without stopping to fight |
+| right click again (anywhere, within 4 seconds) | same, running: they drop what they are doing and go there without stopping to fight or make snowballs |
 | click a penguin type in the panel (bottom right, next to the minimap) | keep only that type selected; the arrow disbands them |
-| `O` | disband the selected penguins |
+| `O` | stop: the selected penguins drop their orders and jobs (gathering, building walls, chasing) |
 | `P` | the alliances panel; `Y` / `N` accept / reject an alliance offer |
 | `J` | look where the last alert happened; or click the alert |
-| `B` (workers selected) | place an 8-tile snow wall section: `R` / mouse wheel rotates, click puts it down, `Shift` keeps placing; right click your wall to take it down |
-| `U` (workers selected) | turn your snow wall into ice: click a section (1 crystal each) |
-| right click a wall | workers: build / patch up / finish turning it into ice; snowballers: knock it down |
+| `B` (workers selected) | snow wall: drag its line, let go, then click the side its front faces; `Shift` keeps placing, right click / `Escape` redraws or stops |
+| `U` (workers selected) | ice wall: drag a box over snow wall (1 crystal for every 8 tiles) |
+| `T` (workers selected) | take wall tiles down: drag a box over them |
+| right click a wall | workers: build / patch up / finish it; snowballers: knock it down (from its front) |
 | `X` | change the class of the selected penguins (worker ⇄ snowballer): they go into their igloo and 10 seconds later come out as the other class; 1 fish each |
 | `Ctrl`+`1`..`9` | make the selected penguins a squad |
 | `Shift`+`1`..`9` | add the selected penguins to that squad |
@@ -167,14 +184,14 @@ Controls
 | mouse wheel / `Page Up` / `Page Down` | zoom |
 | move the mouse to the screen edge / arrow keys / `W` `A` `S` `D` | scroll |
 | `Home` | jump to your igloo |
-| `Enter` | chat; `>name message` whispers to one player (`Tab` completes the name) |
+| `Enter` | chat (bottom left); `>name message` whispers to one player (`Tab` completes the name); while typing, the mouse wheel / `Page Up` / `Page Down` scroll back |
 | `Ctrl`+`V` (Mac: `Cmd`+`V`) | paste into the chat line |
 | `Ctrl`+`C` | copy the newest chat message (while typing: copy the line you typed; `Ctrl`+`X` cuts it) |
 | `.` / `,` | reply to the last whisper / whisper the last player again |
 | `C` | clear the chat messages |
 | `F3` | show / hide the FPS counter |
 | `F11` | fullscreen on / off |
-| `Escape` | the game menu: *Return to game*, *Settings*, *Quit game*; a single player game pauses while it is open |
+| `Escape` | the game menu: *Return to game*, *Settings*, *Quit game* (online: *End match* for the host, *Leave match* for the others, back to the lobby); a single player game pauses while it is open |
 
 Online games
 ------------
@@ -182,34 +199,41 @@ The computer that hosts a game is the server; nothing else is needed.
 
 * **Host:** *Online -> Host a game*, pick a map. The lobby shows how friends
   can join, each with a **Copy** button:
-  * **Game code** (like `KQ7-XM4`), when the game has a relay server.
-    Friends type the code; nobody needs router settings.
   * **Internet**: your public address. The game asks your router to open
     TCP port **5555** for it.
   * **Same network**: for players at home / on the same Wi-Fi.
   * **IPv6**: shown when your computer has a public IPv6 address.
 
-  Press `S` when everybody is in.
-* **Join:** *Online -> Join a game*, type or paste the code or address and
-  press `Enter`. Addresses can be `203.0.113.7`, `203.0.113.7:5556`,
+  Pick the map with *Previous* / *Next* (or the Up / Down keys) and press
+  `S` (*Start match*) when everybody is in.
+* **Join:** *Online -> Join a game*, type or paste the address and press
+  `Enter`. Addresses can be `203.0.113.7`, `203.0.113.7:5556`,
   `[2001:db8::5]:5555` or a host name.
-* **If the router can't open the port** and there is no game code, the
-  lobby says so: forward TCP port 5555 to the address shown under *Same
-  network* in the router's settings, and give friends your public address.
-  If your internet provider puts several homes behind one public address,
-  use a game code, IPv6, or a virtual-LAN program such as ZeroTier or
-  Tailscale.
+* **The lobby stays open between matches.** When a match ends everybody
+  comes back to the lobby: chat, change your penguins, and the host picks a
+  map and starts the next match. The host's *End match* (Escape menu) ends a
+  match for everybody; another player's *Leave match* goes back to the lobby
+  while the computer plays on for them, and *Join the match* (`J`) gets them
+  their igloo back.
+* The lobby shows everybody's **ping**. A player whose connection stays
+  silent for 15 seconds is dropped, and the computer takes over their
+  penguins. Coming back with the same name gives them their igloo back.
+* **If the router can't open the port**, the lobby says so: forward TCP port
+  5555 to the address shown under *Same network* in the router's settings,
+  and give friends your public address. If your internet provider puts
+  several homes behind one public address, use IPv6 or a virtual-LAN program
+  such as ZeroTier or Tailscale.
 * The first time you host, Windows and macOS ask whether the game may accept
   connections: allow it. On Linux with a firewall (`ufw`, `firewalld`),
   allow TCP port 5555.
-* A player who loses their last igloo keeps watching the game until somebody
-  wins, or leaves with `Escape` -> *Quit game*.
-* If a player leaves, the computer takes over their penguins and the game
-  goes on. Someone joining a match that is already running gets a free igloo
-  or one played by the computer.
-* Everybody needs the same version of the game.
+* A player who loses their last igloo keeps watching the match until
+  somebody wins, or goes back to the lobby with `Escape` -> *Leave match*.
+* Someone joining while a match runs goes straight into it, with a free
+  igloo or one played by the computer.
+* Everybody needs the same version of the game: a different version is told
+  so when joining.
 * `snowballz --server [map]` hosts without the menu (for example on a
-  server); the code and addresses are printed in the terminal.
+  server); the addresses are printed in the terminal.
 
 Map editor
 ----------
@@ -218,7 +242,7 @@ Map editor
 * **New map** (80, 120 or 160 tiles square) or **Change a map**.
 * Tools on the left: **Snow** / **Ice** (the ground), **Raise** / **Lower** /
   **Smooth** (hills; hold the button), **Trees**, **Pinnacles**, **Fish**,
-  **Crystal**, **Eraser**, **Igloo** (one per player, at least 2), and the
+  **Crystal**, **Snow mound** (a click places a 3 x 3 mound), **Eraser**, **Igloo** (one per player, at least 2), and the
   **Rapid fire** / **Range** / **Defense** power-ups. The left button paints,
   the right button removes things; `-` / `+` (or `[` `]`) change the brush.
 * The mouse wheel zooms, the middle button or the arrow keys / `W` `A` `S` `D`

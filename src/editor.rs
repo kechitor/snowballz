@@ -10,7 +10,7 @@ use crate::image::Image;
 use crate::rng::Rng;
 use crate::sdl::{self, Rect};
 use crate::ui::{self, Action, DRect, Ev, Input, Page, View, Widget};
-use crate::world::IGLOO_SIZE;
+use crate::world::{IGLOO_SIZE, SNOW_SIZE};
 
 pub enum Exit {
     /// back to the main menu
@@ -30,6 +30,7 @@ enum Tool {
     Pinnacle,
     Fish,
     Crystal,
+    Mound,
     Erase,
     Igloo,
     Power(Power),
@@ -43,7 +44,8 @@ impl Tool {
             Tool::Tree => "Paint trees on snow (right button removes things).",
             Tool::Pinnacle => "Paint ice pinnacles on ice (right button removes things).",
             Tool::Fish | Tool::Crystal => "Paint resources for workers to gather (right button removes things).",
-            Tool::Erase => "Remove trees, pinnacles, fish, crystals and power-ups.",
+            Tool::Mound => "Click to place a snow mound (3x3, never runs out: workers gather snow there for walls).",
+            Tool::Erase => "Remove trees, pinnacles, fish, crystals, snow mounds and power-ups.",
             Tool::Igloo => "Click to place an igloo (one per player); right-click one to remove it.",
             Tool::Power(_) => "Click: add a power-up, right-click: remove. In game: this many drop each minute, at random.",
         }
@@ -109,6 +111,7 @@ fn tool_color(r: Res) -> Option<[u8; 3]> {
         Res::Pinnacle => Some([70, 130, 190]),
         Res::Fish => Some([20, 50, 150]),
         Res::Crystal => Some([200, 40, 200]),
+        Res::Snow => Some([250, 250, 255]),
     }
 }
 
@@ -285,6 +288,12 @@ impl Editor {
                 }
                 m.g.powerups.retain(|&(_, x, y)| (x, y) != (tx, ty));
             }
+        } else if tool == Tool::Mound && !erase {
+            if first {
+                if let Err(e) = m.add_mound(tx - SNOW_SIZE / 2, ty - SNOW_SIZE / 2) {
+                    message = Some(e);
+                }
+            }
         } else if tool == Tool::Igloo {
             if first && m.igloo_at(tx, ty).is_none() {
                 if let Err(e) = m.add_igloo(tx - IGLOO_SIZE / 2, ty - IGLOO_SIZE / 2) {
@@ -313,9 +322,13 @@ impl Editor {
                     }
                     let Some(i) = m.idx(xx, yy) else { continue };
                     let under_igloo = m.igloo_at(xx, yy).is_some();
+                    let mound = m.mound_at(xx, yy);
                     let falloff = 1.0 - d / (r as f64 + 1.0);
                     if erase || tool == Tool::Erase {
                         m.g.res[i] = Res::None;
+                        if let Some(j) = mound {
+                            m.g.res[j] = Res::None;
+                        }
                         m.g.powerups.retain(|&(_, x, y)| (x, y) != (xx, yy));
                         continue;
                     }
@@ -326,7 +339,7 @@ impl Editor {
                                 m.g.res[i] = Res::None;
                             }
                         }
-                        Tool::Ice if !under_igloo => {
+                        Tool::Ice if !under_igloo && mound.is_none() => {
                             m.g.ice[i] = true;
                             if m.g.res[i] == Res::Tree {
                                 m.g.res[i] = Res::None;
@@ -352,7 +365,7 @@ impl Editor {
                             let h = m.g.height[i] as i32;
                             m.g.height[i] = (h + ((avg - h) as f64 * falloff * 0.5).round() as i32).clamp(0, 255) as u8;
                         }
-                        Tool::Tree | Tool::Pinnacle | Tool::Fish | Tool::Crystal if !under_igloo => {
+                        Tool::Tree | Tool::Pinnacle | Tool::Fish | Tool::Crystal if !under_igloo && mound.is_none() => {
                             let (res, ok) = match tool {
                                 Tool::Tree => (Res::Tree, !m.g.ice[i]),
                                 Tool::Pinnacle => (Res::Pinnacle, m.g.ice[i]),
@@ -435,6 +448,9 @@ impl Editor {
                 }
                 if let Some(rc) = tool_color(m.g.res[i]) {
                     c = [rc[0] as f64, rc[1] as f64, rc[2] as f64];
+                }
+                if m.g.res[i] != Res::Snow && m.mound_at(x as i32, y as i32).is_some() {
+                    c = [235.0, 238.0, 250.0];
                 }
                 self.preview.set(x, y, [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]);
             }
@@ -544,6 +560,7 @@ impl Editor {
             let pins = gfx::texture_sized("data/icepinnacles.png", 256);
             let fish = gfx::texture_sized("data/fish.png", 32);
             let crystal = gfx::texture_sized("data/crystal.png", 32);
+            let mounds = [gfx::texture_sized("data/snowmound.png", 96), gfx::texture_sized("data/snowmound2.png", 96)];
             for ty in (ay - 2).max(0)..=(by + 2).min(mh - 1) {
                 for tx in (ax - 2).max(0)..=(bx + 2).min(mw - 1) {
                     let i = (ty * mw + tx) as usize;
@@ -554,6 +571,15 @@ impl Editor {
                         Res::Pinnacle => (pins.sub(64 * ((tx + ty) % 2), 0, 64, 64), 2.0, 2.0),
                         Res::Fish => (fish, 1.0, 1.0),
                         Res::Crystal => (crystal, 1.0, 1.0),
+                        Res::Snow => {
+                            // (the same of the two as in the game; over its 3x3)
+                            let t = mounds[((tx * 7 + ty * 3) & 1) as usize];
+                            let n = SNOW_SIZE as f64;
+                            let (mw, mh) = (t.w as f64 / 32.0, t.h as f64 / 32.0);
+                            let dst = Rect::new((sx + (n - mw) / 2.0 * z) as i32, (sy + (n - mh) * z) as i32, (mw * z) as i32, (mh * z) as i32);
+                            gfx::blit(&t, None, dst, 1.0);
+                            continue;
+                        }
                         Res::None => continue,
                     };
                     let dst = Rect::new((sx - (w - 1.0) / 2.0 * z) as i32, (sy - (h - 1.0) * z) as i32, (w * z) as i32, (h * z) as i32);
@@ -642,7 +668,7 @@ impl Editor {
         let groups: [(&str, &[(&str, Tool)]); 4] = [
             ("Ground", &[("Snow", Tool::Snow), ("Ice", Tool::Ice)]),
             ("Hills", &[("Raise", Tool::Raise), ("Lower", Tool::Lower), ("Smooth", Tool::Smooth)]),
-            ("Things", &[("Trees", Tool::Tree), ("Pinnacles", Tool::Pinnacle), ("Fish", Tool::Fish), ("Crystal", Tool::Crystal), ("Eraser", Tool::Erase)]),
+            ("Things", &[("Trees", Tool::Tree), ("Pinnacles", Tool::Pinnacle), ("Fish", Tool::Fish), ("Crystal", Tool::Crystal), ("Snow mound", Tool::Mound), ("Eraser", Tool::Erase)]),
             ("Players & power-ups", &[("Igloo", Tool::Igloo), ("Rapid fire", Tool::Power(Power::DoubleSnowball)), ("Range", Tool::Power(Power::Range)), ("Defense", Tool::Power(Power::Defense))]),
         ];
         for (title, tools) in groups {

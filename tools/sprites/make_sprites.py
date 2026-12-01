@@ -1,5 +1,5 @@
-"""The penguin sprite sheets, trees, ice pinnacles, igloo, crystals, frozen
-penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
+"""The penguin sprite sheets, trees, ice pinnacles, igloo, crystals, snow
+mounds, frozen penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
 size; and the fish holes (no Blender files) from painted pictures.
 
     python3 tools/sprites/make_sprites.py BLENDS_DIR [BLENDER_2.79]
@@ -52,7 +52,21 @@ SHEETS = {
     'walkfish': ('walkanimation_worker_fish', 'base', None),
     'workerwalkfish': ('walkanimation_worker_fish', 'outfit', None),
     'walkcrystal': ('walkanimation_worker_crystal', 'base', None),
+    # carrying snow home from a snow mound, and putting it down at the igloo
+    'walksnow': ('walkanimation_worker_snow', 'base', None),
+    'workerwalksnow': ('walkanimation_worker_snow', 'outfit', None),
+    'unloadsnow': ('unload_worker_snow', 'base', None),
+    'workerunloadsnow': ('unload_worker_snow', 'outfit', None),
 }
+
+# an outfit sheet that comes out empty (no cap in its file) is taken from
+# this one instead
+OUTFIT_FALLBACK = {'workerwalksnow': 'workerwalkfish', 'workerunloadsnow': 'workerunloadcrystal'}
+
+# the snow mounds: 3 x 3 tiles (96 x 96 in the old size), the mound as wide
+# as its tiles and standing on the bottom of them, whatever its camera
+MOUNDS = {'snowmound': 'snowmound', 'snowmound2': 'snowmound2'}
+MOUND_SIZE = 96
 
 # picture: (size of the old picture, [(blend file, x, y of its old top left corner, frame)])
 # the offsets put each render where the old picture had it
@@ -141,6 +155,22 @@ def sheet(blender, blends, tmp, name):
             img.paste(get(s + i), (i * cell, row * cell))
         if get_idle:
             img.paste(get_idle(s), (10 * cell, row * cell))
+    if name in OUTFIT_FALLBACK and img.getbbox() is None:
+        return sheet(blender, blends, tmp, OUTFIT_FALLBACK[name])
+    return img
+
+
+def mound(blender, blends, tmp, name):
+    r = render(blender, blends, tmp, MOUNDS[name], 'base', [1])(1)
+    box = r.getbbox()
+    size = MOUND_SIZE * SCALE
+    img = Image.new('RGBA', (size, size))
+    if box is None:
+        return img
+    r = r.crop(box)
+    k = min(size / r.width, size / r.height)
+    r = r.resize((max(1, round(r.width * k)), max(1, round(r.height * k))), Image.LANCZOS)
+    img.alpha_composite(r, ((size - r.width) // 2, size - r.height))
     return img
 
 
@@ -211,7 +241,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix='snowballz-sprites-')
     made_blends(blender, blends, tmp)
     jobs = ([(sheet, n) for n in SHEETS] + [(picture, n) for n in PICTURES] +
-            [(frozen_outfit, n) for n in FROZEN_OUTFITS] + [(marker, n) for n in MARKERS] + [(painted, n) for n in PAINTED] + [(walls, 'walls')])
+            [(frozen_outfit, n) for n in FROZEN_OUTFITS] + [(mound, n) for n in MOUNDS] + [(marker, n) for n in MARKERS] + [(painted, n) for n in PAINTED] + [(walls, 'walls')])
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for name, img in pool.map(lambda j: (j[1], j[0](blender, blends, tmp, j[1])), jobs):
             img.save(os.path.join(DATA, name + '.png'), optimize=True)

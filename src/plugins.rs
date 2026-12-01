@@ -231,20 +231,16 @@ pub fn fire(w: &mut World, ev: Event) {
     }
 }
 
-/// Has a player, or a team of allies, won?  Conquer: every igloo belongs
-/// to one team.  Gather: a team has the amount times its size (server /
-/// single player).
+/// Has a player, or allies together, won?  Conquer: every igloo belongs
+/// to players who are all allies of each other.  Gather: a player and
+/// the players they made an alliance with have the amount times their
+/// number (server / single player).
 pub fn check_victory(w: &mut World) {
     let ids: Vec<Pid> = w.players.keys().copied().collect();
     if let Some(g) = &w.plugins.gather {
         let (gk, amount) = (g.kind, g.amount);
-        let mut done: Vec<Pid> = Vec::new();
         for &p in &ids {
-            if done.contains(&p) {
-                continue;
-            }
-            let team = crate::alliance::team_of(w, p);
-            done.extend(team.iter().copied());
+            let team = crate::alliance::side_of(w, p);
             let total: i32 = (0..w.buildings.len()).filter(|&b| w.buildings[b].player.is_some_and(|o| team.contains(&o))).map(|b| w.num_storage(b, gk)).sum();
             if total >= amount * team.len() as i32 {
                 for &o in &ids {
@@ -274,12 +270,14 @@ pub fn check_victory(w: &mut World) {
                 w.set_victory(p, Some(false));
             }
         }
-        // every igloo held by one team
-        if let Some(Some(first)) = owners.first().copied() {
-            if owners.iter().all(|o| crate::alliance::friendly(w, *o, Some(first)) && o.is_some()) {
-                let team = crate::alliance::team_of(w, first);
+        // every igloo held by players who are all allies of each other
+        if owners.iter().all(|o| o.is_some()) && !owners.is_empty() {
+            let mut held: Vec<Pid> = owners.iter().flatten().copied().collect();
+            held.sort_unstable();
+            held.dedup();
+            if crate::alliance::all_allied(w, &held) {
                 for &o in &ids {
-                    w.set_victory(o, Some(team.contains(&o)));
+                    w.set_victory(o, Some(held.contains(&o)));
                 }
             }
         }
@@ -326,7 +324,6 @@ pub fn tick(w: &mut World) {
 
 /// The players' countdowns go by this "chat message" from nobody: older
 /// versions (and the Python one) leave messages from unknown players out.
-pub const TIMER_FROM: u16 = 0xfffe;
 const TIMER_PREFIX: &str = "#powerup-timer ";
 
 /// Start the countdown to the next drop here and (hosting) for everybody,
@@ -336,7 +333,7 @@ pub fn announce(w: &mut World, ms_left: u32, dropped: bool, to: Option<crate::ne
         timer_heard(w, ms_left, dropped);
     }
     if w.role == Role::Server {
-        let m = crate::net::Msg::ChatMessage { msg: format!("{}{} {}", TIMER_PREFIX, ms_left, dropped as u8), from_id: TIMER_FROM, to_id: 0xffff };
+        let m = crate::net::Msg::Control { text: format!("{}{} {}", TIMER_PREFIX, ms_left, dropped as u8) };
         match to {
             Some(c) => w.send_to(m, &[c], &[]),
             None => w.send(m),
@@ -344,15 +341,15 @@ pub fn announce(w: &mut World, ms_left: u32, dropped: bool, to: Option<crate::ne
     }
 }
 
-/// Hidden "chat messages" (from nobody, see `TIMER_FROM`) that carry what
-/// the original protocol has no message for.
+/// Control messages (`net::Msg::Control`) for what has no message of its
+/// own.
 const KIND_PREFIX: &str = "#unit-kind ";
 const SWITCH_PREFIX: &str = "#switch-class ";
 
 /// Host: tell everybody a penguin changed class.
 pub fn send_unit_kind(w: &mut World, ui: usize) {
     if w.role == Role::Server {
-        let m = crate::net::Msg::ChatMessage { msg: format!("{}{} {}", KIND_PREFIX, ui, w.units[ui].kind.name()), from_id: TIMER_FROM, to_id: 0xffff };
+        let m = crate::net::Msg::Control { text: format!("{}{} {}", KIND_PREFIX, ui, w.units[ui].kind.name()) };
         w.send(m);
     }
 }
@@ -360,17 +357,14 @@ pub fn send_unit_kind(w: &mut World, ui: usize) {
 /// Client: ask the host to send these penguins home to change class.
 pub fn request_switch(w: &mut World, ids: &[usize]) {
     let list: Vec<String> = ids.iter().map(|u| u.to_string()).collect();
-    let m = crate::net::Msg::ChatMessage { msg: format!("{}{}", SWITCH_PREFIX, list.join(",")), from_id: TIMER_FROM, to_id: 0xffff };
+    let m = crate::net::Msg::Control { text: format!("{}{}", SWITCH_PREFIX, list.join(",")) };
     w.send(m);
 }
 
-/// Host: a hidden message from the player `from` (true if it was one).
-pub fn hidden_request(w: &mut World, msg: &str, from_id: u16, from: Option<Pid>) -> bool {
-    if from_id != TIMER_FROM {
-        return false;
-    }
-    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) {
-        return true;
+/// Host: a control message from the player `from`.
+pub fn host_control(w: &mut World, msg: &str, from: Option<Pid>) {
+    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) || crate::formation::host_message(w, msg, from) {
+        return;
     }
     if let Some(rest) = msg.strip_prefix(SWITCH_PREFIX) {
         let ids: Vec<usize> = rest.split(',').filter_map(|v| v.trim().parse().ok()).filter(|&u| u < w.units.len()).collect();
@@ -378,16 +372,12 @@ pub fn hidden_request(w: &mut World, msg: &str, from_id: u16, from: Option<Pid>)
             crate::unit::order_switch(w, from, &ids);
         }
     }
-    true
 }
 
-/// A client heard a hidden message from the host (true if it was one).
-pub fn timer_message(w: &mut World, msg: &str, from_id: u16) -> bool {
-    if from_id != TIMER_FROM {
-        return false;
-    }
+/// A player's game heard a control message from the host.
+pub fn client_control(w: &mut World, msg: &str) {
     if crate::alliance::client_message(w, msg) || crate::wall::client_message(w, msg) || crate::stats::client_message(w, msg) || crate::ai::client_message(w, msg) {
-        return true;
+        return;
     }
     if let Some(rest) = msg.strip_prefix(KIND_PREFIX) {
         let mut it = rest.split(' ');
@@ -404,7 +394,7 @@ pub fn timer_message(w: &mut World, msg: &str, from_id: u16) -> bool {
                 w.units[u].switch_done_at = None;
             }
         }
-        return true;
+        return;
     }
     if let Some(rest) = msg.strip_prefix(TIMER_PREFIX) {
         let mut it = rest.split(' ');
@@ -413,7 +403,6 @@ pub fn timer_message(w: &mut World, msg: &str, from_id: u16) -> bool {
             timer_heard(w, ms, dropped);
         }
     }
-    true
 }
 
 fn timer_heard(w: &mut World, ms_left: u32, dropped: bool) {

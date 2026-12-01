@@ -88,11 +88,12 @@ fn end_select(w: &mut World) {
     w.select_box_end = None;
 }
 
-/// How close a second order must be to the first to count as "again".
-const ORDER_AGAIN_TILES: i32 = 2;
+/// How soon a second order to the same penguins must follow the first to
+/// count as "again" (anywhere on the map).
+const ORDER_AGAIN_MS: u32 = 4000;
 
-/// Send the selected penguins somewhere (right click; middle click, or the
-/// same order twice, runs).
+/// Send the selected penguins somewhere (right click; middle click, or a
+/// second order soon after, runs).
 /// The tile of the enemy penguin (snowballers selected) or the resource
 /// (workers selected) drawn at map pixel `p`, when the tile clicked has
 /// nothing of the kind itself.
@@ -162,20 +163,27 @@ fn set_job(w: &mut World, pos: (f64, f64), run_mode: bool) {
             tile = t;
         }
     }
-    // the same penguins sent to the same place again: they go there
-    // without stopping to fight (like a middle click)
+    // the same penguins sent somewhere again (a second click, anywhere):
+    // they drop everything and go there without stopping to fight or make
+    // snowballs (like a middle click)
     let mut run_mode = run_mode;
-    if let Some((last, who)) = &w.last_order {
-        if *who == w.selected && (last.0 - tile.0).abs() <= ORDER_AGAIN_TILES && (last.1 - tile.1).abs() <= ORDER_AGAIN_TILES {
+    let now = w.now();
+    if let Some((at, who)) = &w.last_order {
+        if *who == w.selected && now.wrapping_sub(*at) < ORDER_AGAIN_MS {
             run_mode = true;
         }
     }
-    w.last_order = Some((tile, w.selected.clone()));
+    w.last_order = Some((now, w.selected.clone()));
     let sel: Vec<usize> = w.selected.iter().copied().collect();
-    if w.is_server() {
-        for &u in &sel {
-            unit::set_job(w, u, tile, run_mode, sel.len());
+    if let Some(wi) = wall::at(w, tile.0, tile.1).filter(|&wi| w.walls[wi].built()) {
+        let s = &w.walls[wi];
+        let sb: Vec<usize> = sel.iter().copied().filter(|&u| w.units[u].kind == UnitKind::Snowballer).collect();
+        if !sb.is_empty() && sb.iter().all(|&u| !s.in_front((w.units[u].x, w.units[u].y))) {
+            w.notice("Snowballers can only knock a wall down from its front (where its arrows point)");
         }
+    }
+    if w.is_server() {
+        crate::formation::order(w, &sel, tile, run_mode);
     } else {
         let ids = sel.iter().map(|&u| u as u16).collect();
         w.send(Msg::SetJob { pos: (tile.0 as u16, tile.1 as u16), run_mode, unit_ids: ids });
@@ -190,7 +198,6 @@ fn set_job(w: &mut World, pos: (f64, f64), run_mode: bool) {
     let mx = x + w.view.x - 16.0;
     let my = y + w.view.y - 23.0;
     let color = w.me.and_then(|p| w.players.get(&p)).map(|p| p.color).unwrap_or([255; 3]);
-    let now = w.now();
     let t = w.tile(tile.0, tile.1).unwrap();
     let gatherable = t.resource.map(|r| w.resources[r].kind.gatherable()).unwrap_or(false);
     if run_mode || t.building.is_some() {
@@ -213,6 +220,15 @@ fn ally_action(w: &mut World, a: hud::AllyAction) {
         hud::AllyAction::Offer(p) => crate::alliance::request_offer(w, p),
         hud::AllyAction::Accept(p) => crate::alliance::request_answer(w, p, true),
         hud::AllyAction::Reject(p) => crate::alliance::request_answer(w, p, false),
+        hud::AllyAction::Break(p) => {
+            let now = sdl::ticks();
+            if w.break_confirm.is_some_and(|(q, at)| q == p && now.wrapping_sub(at) < hud::BREAK_CONFIRM_MS) {
+                w.break_confirm = None;
+                crate::alliance::request_break(w, p);
+            } else {
+                w.break_confirm = Some((p, now));
+            }
+        }
         hud::AllyAction::Level(p) => {
             let next = w.players.get(&p).map(|pl| pl.ai_level.next());
             if let Some(l) = next {
@@ -283,62 +299,123 @@ fn selected_workers(w: &World) -> Vec<usize> {
     w.selected.iter().copied().filter(|&u| w.units[u].kind == UnitKind::Worker).collect()
 }
 
-/// B / U: plan a snow wall, or pick sections to turn into ice (with
-/// workers selected).
+/// B / U / T: plan a snow wall, or pick wall tiles to turn into ice or to
+/// take down (with workers selected).
 pub fn wall_mode(w: &mut World, mode: WallMode) {
     if selected_workers(w).is_empty() {
-        w.notice("Select some workers first: they build the walls");
+        w.notice("Select some workers first: they build and take down the walls");
         return;
     }
     w.wall_mode = if w.wall_mode == Some(mode) { None } else { Some(mode) };
+    w.wall_drag = None;
 }
 
-/// A click while planning walls: put the wall piece down (B), or turn the
-/// section under the mouse into ice (U).
-fn wall_click(w: &mut World, tile: (i32, i32)) {
-    let Some(mode) = w.wall_mode else { return };
+fn leave_wall_mode(w: &mut World) {
+    w.wall_mode = None;
+    w.wall_drag = None;
+}
+
+/// (Shift keeps planning)
+fn done_planning(w: &mut World) {
+    if sdl::mod_state() & sdl::KMOD_SHIFT == 0 {
+        leave_wall_mode(w);
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{} {}{}", n, one, if n == 1 { "" } else { "s" })
+}
+
+/// A mouse button pressed while planning walls.  Left: start dragging (a
+/// wall's line, or a box round tiles), or - once a wall's line is drawn -
+/// put it down with its front towards the mouse.  Right: drop the drag,
+/// or stop planning.
+fn wall_press(w: &mut World, button: u8, tile: (i32, i32)) {
+    match button {
+        1 => match w.wall_drag {
+            Some(d) if d.fixed => place_wall(w),
+            _ => w.wall_drag = Some(wall::Drag { start: tile, end: tile, fixed: false }),
+        },
+        3 if w.wall_drag.is_some() => w.wall_drag = None,
+        3 => leave_wall_mode(w),
+        _ => {}
+    }
+}
+
+/// The left button let go while planning: a wall's line is drawn (the
+/// next click picks its front), or the box's tiles get their job.
+fn wall_release(w: &mut World, tile: (i32, i32)) {
+    let Some(mut d) = w.wall_drag.filter(|d| !d.fixed) else { return };
+    d.end = tile;
+    match w.wall_mode {
+        Some(WallMode::Build) => w.wall_drag = Some(wall::Drag { fixed: true, ..d }),
+        Some(mode) => {
+            w.wall_drag = None;
+            box_job(w, mode, d);
+        }
+        None => w.wall_drag = None,
+    }
+}
+
+/// Put the wall drawn down, its front facing the mouse.
+fn place_wall(w: &mut World) {
     let workers = selected_workers(w);
-    if workers.is_empty() {
-        w.wall_mode = None;
+    let Some((tiles, face)) = wall::planned(w) else { return };
+    let Some(d) = w.wall_drag.take() else { return };
+    let fits = tiles.iter().filter(|t| t.1).count();
+    if fits == 0 || workers.is_empty() {
+        w.notice("The wall doesn't fit there (not on trees, ice pinnacles, fish holes, crystal, snow mounds, other walls or by an igloo door)");
         return;
     }
-    match mode {
-        WallMode::Build => {
-            let tiles = wall::piece_tiles(tile, w.wall_rot);
-            if !tiles.iter().all(|&(x, y)| wall::can_place(w, x, y)) {
-                w.notice("The wall doesn't fit there (it can't go on trees, ice pinnacles, fish holes, crystal, other walls or by an igloo door): move or rotate it (R)");
-                return;
-            }
-            let (a, b) = (tiles[0], tiles[tiles.len() - 1]);
-            wall::request_plan(w, a, b, &workers);
-            w.notice(&format!("Snow wall section planned ({} worker{} on it)", workers.len(), if workers.len() == 1 { "" } else { "s" }));
-        }
-        WallMode::Ice => {
-            let me = w.me;
-            let walls = wall::upgradable(w, me, &[tile]);
-            if walls.is_empty() {
-                w.notice("Click a finished section of your snow wall to turn it into ice");
-                return;
-            }
-            let have = me.map(|p| wall::crystal_of(w, p)).unwrap_or(0);
-            if have < wall::ICE_CRYSTAL {
-                w.notice(&format!("Not enough crystal: ice costs {} a section", wall::ICE_CRYSTAL));
-                return;
-            }
-            wall::request_ice(w, &walls, &workers);
-            w.notice(&format!("Turning a section into ice ({} crystal)", wall::ICE_CRYSTAL));
-        }
+    let have = w.me.map(|p| wall::snow_tiles(w, p)).unwrap_or(0);
+    if have == 0 {
+        w.notice(&format!("Not enough snow: a wall tile costs {} snow (workers gather it at snow mounds)", wall::SNOW_PER_TILE));
+        return;
     }
-    // (Shift keeps planning)
-    if sdl::mod_state() & sdl::KMOD_SHIFT == 0 {
-        w.wall_mode = None;
+    wall::request_plan(w, d.start, d.end, face, &workers);
+    let n = fits.min(have);
+    let skipped = tiles.len() - fits;
+    let mut note = if skipped > 0 { format!(", {} in the way left out", skipped) } else { String::new() };
+    if n < fits {
+        note += &format!(", snow for {} of {}", n, fits);
     }
+    w.notice(&format!("Snow wall planned: {}{}: {} snow ({} on it)", plural(n, "tile"), note, n as i32 * wall::SNOW_PER_TILE, plural(workers.len(), "worker")));
+    done_planning(w);
 }
 
-/// Turn the wall piece being placed (R, or the mouse wheel).
-fn rotate_wall(w: &mut World, by: i32) {
-    let n = wall::ROTATIONS.len() as i32;
-    w.wall_rot = (w.wall_rot as i32 + by).rem_euclid(n) as usize;
+/// Turn the wall tiles in a box into ice (U), or take them down (T).
+fn box_job(w: &mut World, mode: WallMode, d: wall::Drag) {
+    let workers = selected_workers(w);
+    let picked = wall::in_box(w, d.start, d.end);
+    match mode {
+        WallMode::Ice => {
+            let tiles = wall::upgradable(w, &picked);
+            if tiles.is_empty() {
+                w.notice("Drag over finished snow wall to turn it into ice");
+                return;
+            }
+            let have = w.me.map(|p| wall::crystal_of(w, p)).unwrap_or(0).max(0) as usize;
+            if have == 0 {
+                w.notice(&format!("Not enough crystal: ice costs 1 crystal for every {} tiles", wall::ICE_TILES));
+                return;
+            }
+            let n = tiles.len().min(have * wall::ICE_TILES);
+            wall::request_ice(w, &tiles, &workers);
+            let short = if n < tiles.len() { format!(" (crystal for {} of {})", n, tiles.len()) } else { String::new() };
+            w.notice(&format!("Turning {} into ice{}: {} crystal", plural(n, "tile"), short, wall::ice_cost(n)));
+        }
+        WallMode::Dismantle => {
+            let tiles = wall::removable(w, &picked);
+            if tiles.is_empty() {
+                w.notice("Drag over wall tiles to take them down");
+                return;
+            }
+            wall::request_dismantle(w, &tiles, &workers);
+            w.notice(&format!("Taking down {} (faster from behind the wall)", plural(tiles.len(), "wall tile")));
+        }
+        WallMode::Build => {}
+    }
+    done_planning(w);
 }
 
 /// Make the selected penguins squad `n` (Ctrl+n), or add them to it
@@ -396,6 +473,12 @@ const SQUAD_DOUBLE_TAP_MS: u32 = 400;
 
 pub fn disban_units(w: &mut World) {
     let sel: Vec<usize> = w.selected.iter().copied().collect();
+    if sel.is_empty() {
+        return;
+    }
+    w.wall_mode = None;
+    w.wall_drag = None;
+    w.notice(&format!("Stopped {}: their orders and jobs are called off", plural(sel.len(), "penguin")));
     if !w.is_server() {
         let ids = sel.iter().map(|&u| u as u16).collect();
         w.send(Msg::DisbanUnits { unit_ids: ids });
@@ -440,184 +523,33 @@ fn scroll_screen(w: &mut World, pos: (i32, i32), dt: u32) {
     bind_screen(w);
 }
 
-fn common_prefix(items: &[String]) -> String {
-    let Some(first) = items.first() else { return String::new() };
-    let mut p: Vec<char> = first.chars().collect();
-    for s in &items[1..] {
-        let n = p.iter().zip(s.chars()).take_while(|(a, b)| **a == *b).count();
-        p.truncate(n);
-    }
-    p.into_iter().collect()
-}
-
-/// Ctrl (Command on a Mac) is held.
-fn shortcut_held() -> bool {
-    sdl::mod_state() & (sdl::KMOD_CTRL | sdl::KMOD_GUI) != 0
-}
-
-/// Ctrl+V / Cmd+V / Shift+Insert
-fn is_paste(key: i32) -> bool {
-    (key == sdl::K_V && shortcut_held()) || (key == sdl::K_INSERT && sdl::mod_state() & sdl::KMOD_SHIFT != 0)
-}
-
-/// Ctrl+C / Cmd+C / Ctrl+Insert
-fn is_copy(key: i32) -> bool {
-    (key == sdl::K_C || key == sdl::K_INSERT) && shortcut_held()
-}
-
-const COPIED: &str = "Copied to the clipboard";
-
-/// Add the clipboard's text (its first line) to the chat line.
-fn paste_into_chat(w: &mut World) {
-    let text = sdl::clipboard();
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    for c in line.chars() {
-        if !c.is_control() && w.chat.msg.chars().count() < 200 {
-            w.chat.msg.push(c);
-        }
-    }
-}
-
-/// Copy the newest message on the screen (a chat line without the name).
-fn copy_last_message(w: &mut World) {
-    let text = w.messages.iter().rev().filter(|m| !m.force_close && !m.copy.is_empty()).map(|m| m.copy.clone()).next();
-    match text {
-        Some(t) if sdl::set_clipboard(&t) => w.notice_copy(&format!("{}: {}", COPIED, t), ""),
-        Some(_) => w.notice_copy("Could not copy (no clipboard)", ""),
-        None => w.notice_copy("No message to copy", ""),
-    }
-}
-
 /// A key pressed while typing a chat line.
 pub fn handle_chatting(w: &mut World, key: i32) {
-    if is_paste(key) {
-        paste_into_chat(w);
-        return;
-    }
-    if is_copy(key) || (key == sdl::K_X && shortcut_held()) {
-        if w.chat.msg.is_empty() {
-            copy_last_message(w);
-        } else if sdl::set_clipboard(&w.chat.msg) && key == sdl::K_X {
-            w.chat.msg.clear();
+    let names = w.other_names();
+    let now = w.now();
+    if let Some(line) = crate::chat::typing_key(&mut w.chat, &mut w.messages, key, &names, now) {
+        if let Some(me) = w.me {
+            w.player_send_msg(me, &line);
         }
-        return;
-    }
-    match key {
-        sdl::K_RETURN | sdl::K_KP_ENTER => {
-            if !w.chat.msg.is_empty() {
-                let msg = w.chat.msg.clone();
-                if let Some(me) = w.me {
-                    w.player_send_msg(me, &msg);
-                }
-                if msg.starts_with('>') {
-                    w.chat.last_chat_name = msg.split_whitespace().next().unwrap_or("").to_string();
-                }
-                w.chat.msg.clear();
-            }
-            w.chat.help.clear();
-            w.chat.chatting = false;
-        }
-        sdl::K_ESCAPE => {
-            w.chat.msg.clear();
-            w.chat.chatting = false;
-            w.chat.help.clear();
-        }
-        sdl::K_BACKSPACE => {
-            w.chat.last_back_press = w.now();
-            w.chat.msg.pop();
-        }
-        sdl::K_TAB => {
-            // tab completion
-            let cur = w.chat.msg.clone();
-            if cur.is_empty() || cur.split_whitespace().count() > 1 {
-                return;
-            }
-            let mut options: Vec<String> = Vec::new();
-            if cur.starts_with('/') {
-                options = ["/say"].iter().filter(|o| o.contains(&cur)).map(|s| s.to_string()).collect();
-            }
-            if cur.starts_with('>') {
-                options = w
-                    .players
-                    .values()
-                    .filter(|p| Some(p.id) != w.me)
-                    .map(|p| format!(">{}", p.name))
-                    .filter(|o| o.contains(&cur))
-                    .collect();
-            }
-            if options.len() == 1 {
-                w.chat.msg = format!("{} ", options[0]);
-                w.chat.help.clear();
-            } else if options.len() > 1 {
-                w.chat.msg = common_prefix(&options);
-                w.chat.help = options.join("  ");
-            }
-        }
-        _ => {}
     }
 }
 
-/// Start typing a chat line (the key's own character is not typed).
-fn start_chat(w: &mut World, text: String) {
-    w.chat.chatting = true;
-    w.chat.msg = text;
-    w.chat.swallow_text = true;
-}
-
-/// Keys that work in the lobby and in the game (not while chatting).
-/// Returns false if the key wasn't one of them.
+/// Keys for the chat while not typing.  Returns false if the key wasn't
+/// one of them.
 pub fn chat_keys(w: &mut World, key: i32) -> bool {
-    if is_paste(key) {
-        // start a chat line with the clipboard's text
-        start_chat(w, String::new());
-        w.chat.swallow_text = false;
-        paste_into_chat(w);
-        return true;
-    }
-    if is_copy(key) {
-        copy_last_message(w);
-        return true;
-    }
-    match key {
-        sdl::K_C => w.clear_messages(),
-        sdl::K_COMMA => {
-            if !w.chat.last_chat_name.is_empty() {
-                let t = format!("{} ", w.chat.last_chat_name);
-                start_chat(w, t);
-            }
-        }
-        sdl::K_PERIOD => {
-            if !w.chat.last_received_from.is_empty() {
-                let t = format!(">{} ", w.chat.last_received_from);
-                start_chat(w, t);
-            }
-        }
-        sdl::K_RETURN | sdl::K_KP_ENTER => start_chat(w, String::new()),
-        _ => return false,
-    }
-    true
+    let now = w.now();
+    crate::chat::idle_key(&mut w.chat, &mut w.messages, key, now)
 }
 
 /// Text typed while chatting.
 pub fn chat_text(w: &mut World, text: &str) {
-    if w.chat.swallow_text {
-        w.chat.swallow_text = false;
-        return;
-    }
-    if w.chat.chatting {
-        for c in text.chars() {
-            if !c.is_control() && w.chat.msg.chars().count() < 200 {
-                w.chat.msg.push(c);
-            }
-        }
-    }
+    crate::chat::text_input(&mut w.chat, text);
 }
 
 /// Hold backspace to delete more.
 pub fn chat_backspace_repeat(w: &mut World) {
-    if w.chat.chatting && w.now().wrapping_sub(w.chat.last_back_press) > 300 && sdl::key_pressed(sdl::SCAN_BACKSPACE) {
-        w.chat.msg.pop();
-    }
+    let now = w.now();
+    crate::chat::backspace_repeat(&mut w.chat, now);
 }
 
 /// Handle input; false = leave the game.
@@ -639,6 +571,7 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
             }
             // settings the game keeps for itself
             w.footprints = settings::get_option("footprints") != "0";
+            w.frozen_flags = settings::get_option("flags") != "0";
             let cursor = settings::get_option("cursor") == "1";
             if cursor != s.use_cursor {
                 s.use_cursor = cursor;
@@ -648,15 +581,11 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
         }
         match e.kind() {
             sdl::QUIT => crate::quit(0),
-            sdl::MOUSEWHEEL if w.wall_mode == Some(WallMode::Build) => {
-                // (placing a wall: the wheel turns it)
-                let y = e.wheel_y();
-                if y != 0 {
-                    rotate_wall(w, if y > 0 { 1 } else { -1 });
-                }
-            }
             sdl::MOUSEWHEEL => {
-                if !w.chat.chatting {
+                if w.chat.chatting || w.chat.contains(gfx::mouse_pos()) {
+                    // (over the open chat: scroll it)
+                    crate::chat::scroll(&mut w.chat, e.wheel_y().signum() * 2);
+                } else {
                     let z = w.view.zoom;
                     change_zoom(w, e.wheel_y() as f64 * 0.1 * z, None);
                 }
@@ -675,10 +604,8 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                     continue;
                 }
                 match key {
-                    sdl::K_ESCAPE if w.wall_mode.is_some() => {
-                        w.wall_mode = None;
-                    }
-                    sdl::K_R if w.wall_mode == Some(WallMode::Build) => rotate_wall(w, 1),
+                    sdl::K_ESCAPE if w.wall_drag.is_some() => w.wall_drag = None,
+                    sdl::K_ESCAPE if w.wall_mode.is_some() => leave_wall_mode(w),
                     sdl::K_ESCAPE => {
                         let title = if w.spectating {
                             "You were defeated"
@@ -687,8 +614,14 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                         } else {
                             "Menu"
                         };
-                        let note = if s.hosting_online { Some("You are the host: quitting ends the game for everybody.") } else { None };
-                        s.game_menu = Some(crate::game_menu::GameMenu::new(title, note));
+                        let (quit, note) = if s.single {
+                            ("Quit game", None)
+                        } else if s.hosting_online {
+                            ("End match", Some("You are the host: this ends the match for everybody (back to the lobby)."))
+                        } else {
+                            ("Leave match", Some("Back to the lobby: the computer plays on for you, and you can join again."))
+                        };
+                        s.game_menu = Some(crate::game_menu::GameMenu::new(title, quit, note));
                         w.select_box_start = None;
                         w.holding_mouse = false;
                         w.minimap_drag = false;
@@ -707,8 +640,10 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                     sdl::K_SPACE => w.draw_minimap = !w.draw_minimap,
                     sdl::K_O => disban_units(w),
                     sdl::K_X if !w.selected.is_empty() => switch_class(w),
+                    sdl::K_F if !w.selected.is_empty() => crate::formation::toggle(w),
                     sdl::K_B => wall_mode(w, WallMode::Build),
                     sdl::K_U => wall_mode(w, WallMode::Ice),
+                    sdl::K_T => wall_mode(w, WallMode::Dismantle),
                     sdl::K_P => w.diplomacy_open = !w.diplomacy_open,
                     sdl::K_Y | sdl::K_N if hud_offer(w).is_some() => {
                         let from = hud_offer(w).unwrap();
@@ -763,24 +698,15 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                     }
                 } else if let Some(n) = squad {
                     tap_squad(w, n);
+                } else if w.chat.contains(pos) {
+                    // (on the open chat panel: nothing behind it)
                 } else if !hud::in_panel(w, pos) {
                     let p = scaled_mouse(w);
                     if w.wall_mode.is_some() {
-                        // planning a wall: click to put the piece down (or to
-                        // turn a section into ice); right click: take down one
-                        // of my sections (in build mode), or stop
+                        // planning walls: drag out a line (then click its
+                        // front) or a box; right click drops it / stops
                         let tile = w.canvas_to_map(p.0, p.1);
-                        let mine = wall::pick(w, tile).filter(|&wi| w.walls[wi].owner == w.me && w.me.is_some());
-                        match (e.button(), mine) {
-                            (1, _) => wall_click(w, tile),
-                            (3, Some(wi)) if w.wall_mode == Some(WallMode::Build) => {
-                                wall::request_take_down(w, wi);
-                                w.notice("Wall section taken down");
-                            }
-                            _ => {
-                                w.wall_mode = None;
-                            }
-                        }
+                        wall_press(w, e.button(), tile);
                     } else {
                         match e.button() {
                             1 => {
@@ -805,12 +731,19 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                         PanelClick::Disband => disban_units(w),
                         PanelClick::SnowWall => wall_mode(w, WallMode::Build),
                         PanelClick::IceWall => wall_mode(w, WallMode::Ice),
+                        PanelClick::TakeDown => wall_mode(w, WallMode::Dismantle),
                         PanelClick::SwitchClass => switch_class(w),
+                        PanelClick::Formation => crate::formation::toggle(w),
                         PanelClick::Nothing => {}
                     }
                 }
                 if w.select_box_start.is_some() {
                     end_select(w);
+                }
+                if e.button() == 1 && w.wall_mode.is_some() && w.holding_mouse {
+                    let (x, y) = scaled_mouse(w);
+                    let tile = w.canvas_to_map(x, y);
+                    wall_release(w, tile);
                 }
                 w.holding_mouse = false;
                 w.minimap_drag = false;
@@ -823,12 +756,18 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
     }
     // (planning walls needs workers)
     if w.wall_mode.is_some() && selected_workers(w).is_empty() {
-        w.wall_mode = None;
+        leave_wall_mode(w);
+    }
+    // dragging out a wall
+    if let Some(d) = w.wall_drag.filter(|d| !d.fixed && w.holding_mouse) {
+        let (x, y) = scaled_mouse(w);
+        let end = w.canvas_to_map(x, y);
+        w.wall_drag = Some(wall::Drag { end, ..d });
     }
     chat_backspace_repeat(w);
 
-    let page_up = sdl::key_pressed(sdl::SCAN_PAGEUP);
-    let page_down = sdl::key_pressed(sdl::SCAN_PAGEDOWN);
+    let page_up = !w.chat.chatting && sdl::key_pressed(sdl::SCAN_PAGEUP);
+    let page_down = !w.chat.chatting && sdl::key_pressed(sdl::SCAN_PAGEDOWN);
     if page_up || page_down {
         let c = (w.view.x + w.view.scale_w() as f64 / 2.0, w.view.y + w.view.scale_h() as f64 / 2.0);
         change_zoom(w, if page_up { 0.02 } else { -0.02 }, Some(c));

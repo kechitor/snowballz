@@ -1,13 +1,10 @@
-//! Hosting a game over the internet: while the lobby is open, the game is
-//! opened at the relay server (a game code, see relay.rs) and a background
-//! thread asks the router (UPnP) to forward the game's port and for the
-//! public address.  The lobby shows the code and the addresses friends can
-//! join with.  Both are closed when the game ends.
+//! Hosting a game over the internet: while the lobby is open, a
+//! background thread asks the router (UPnP) to forward the game's port and
+//! for the public address.  The lobby shows the addresses friends can join
+//! with.  The forwarding is removed when the lobby closes.
 
-use crate::relay::{self, RelayHost};
 use crate::upnp::{self, Mapping};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
-use std::sync::mpsc::Sender;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,15 +34,12 @@ pub struct Hosting {
     pub lan: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
     shared: Arc<Mutex<Shared>>,
-    relay: RelayHost,
 }
 
 impl Hosting {
-    /// Start opening the game at the relay and `port` on the router (in the
-    /// background).  `ipv6`: the server listens on IPv6 too.  Players who
-    /// join through the relay are sent to `adopt` (the server's adopter).
-    pub fn start(port: u16, ipv6: bool, adopt: Sender<TcpStream>) -> Hosting {
-        let relay = RelayHost::start(adopt);
+    /// Start opening `port` on the router (in the background).  `ipv6`:
+    /// the server listens on IPv6 too.
+    pub fn start(port: u16, ipv6: bool) -> Hosting {
         let lan = upnp::lan_ipv4();
         let ipv6 = if ipv6 { upnp::global_ipv6() } else { None };
         let enabled = crate::settings::upnp_enabled();
@@ -76,7 +70,7 @@ impl Hosting {
                 lock(&shared).internet = Internet::Failed("could not start".into());
             }
         }
-        let h = Hosting { port, lan, ipv6, shared, relay };
+        let h = Hosting { port, lan, ipv6, shared };
         if let Some(ip) = h.lan {
             println!("Players on your network can join with: {}", crate::net::format_address(&ip.to_string(), port, crate::net::PORT));
         }
@@ -90,22 +84,14 @@ impl Hosting {
         lock(&self.shared).internet.clone()
     }
 
-    pub fn relay(&self) -> relay::Status {
-        self.relay.status()
+    /// The address friends on the internet can join with, if there is one
+    /// (or else one on the same network).
+    pub fn best_address(&self) -> Option<String> {
+        internet_lines(&self.internet(), self.port, self.lan).0.or_else(|| self.lan.map(|ip| crate::net::format_address(&ip.to_string(), self.port, crate::net::PORT)))
     }
 
-    /// The game code friends can join with, if there is one now.
-    pub fn code(&self) -> Option<String> {
-        match self.relay.status() {
-            relay::Status::Ready(c) => Some(crate::relay_common::format_code(&c)),
-            _ => None,
-        }
-    }
-
-    /// Close the game at the relay and remove the forwarding from the
-    /// router.
+    /// Remove the forwarding from the router.
     pub fn stop(&self) {
-        self.relay.stop();
         stop(&self.shared);
     }
 }
@@ -158,27 +144,9 @@ pub fn describe(i: &Internet, local_port: u16) -> String {
     }
 }
 
-/// What the lobby shows for the game code: (code to copy, explanation).
-pub fn code_lines(r: &relay::Status) -> (Option<String>, Vec<String>) {
-    match r {
-        relay::Status::Off => (None, Vec::new()),
-        relay::Status::Connecting => (None, vec!["Opening the game at the relay server...".into()]),
-        relay::Status::Ready(c) => (
-            Some(crate::relay_common::format_code(c)),
-            vec!["Friends type this code in Join a game. No router settings needed.".into()],
-        ),
-        relay::Status::Failed(e) => (None, vec![format!("No code right now: {}. Trying again...", e)]),
-    }
-}
-
 /// What the lobby shows for the internet: (address to copy, explanation).
-/// With a working game code the notes are kept short (the code is enough).
-pub fn internet_lines(i: &Internet, local_port: u16, lan: Option<Ipv4Addr>, have_code: bool) -> (Option<String>, Vec<String>) {
-    let (addr, notes) = internet_lines_full(i, local_port, lan);
-    if have_code && addr.is_none() && !matches!(i, Internet::Opening) {
-        return (None, vec!["Not reachable directly - friends can use the code above.".into()]);
-    }
-    (addr, notes)
+pub fn internet_lines(i: &Internet, local_port: u16, lan: Option<Ipv4Addr>) -> (Option<String>, Vec<String>) {
+    internet_lines_full(i, local_port, lan)
 }
 
 fn internet_lines_full(i: &Internet, local_port: u16, lan: Option<Ipv4Addr>) -> (Option<String>, Vec<String>) {
@@ -231,19 +199,15 @@ mod tests {
     #[test]
     fn lobby_texts() {
         let open = Internet::Open { public: Some(Ipv4Addr::new(203, 0, 113, 7)), port: 5555 };
-        assert_eq!(internet_lines(&open, 5555, None, false).0.as_deref(), Some("203.0.113.7"));
+        assert_eq!(internet_lines(&open, 5555, None).0.as_deref(), Some("203.0.113.7"));
         let moved = Internet::Open { public: Some(Ipv4Addr::new(203, 0, 113, 7)), port: 5556 };
-        assert_eq!(internet_lines(&moved, 5555, None, false).0.as_deref(), Some("203.0.113.7:5556"));
+        assert_eq!(internet_lines(&moved, 5555, None).0.as_deref(), Some("203.0.113.7:5556"));
         let cgnat = Internet::Open { public: Some(Ipv4Addr::new(100, 70, 1, 2)), port: 5555 };
-        assert!(internet_lines(&cgnat, 5555, None, false).0.is_none());
+        assert!(internet_lines(&cgnat, 5555, None).0.is_none());
         assert!(describe(&cgnat, 5555).contains("carrier-grade"));
         let failed = Internet::Failed("no router answered".into());
-        let (addr, lines) = internet_lines(&failed, 5555, Some(Ipv4Addr::new(192, 168, 1, 20)), false);
+        let (addr, lines) = internet_lines(&failed, 5555, Some(Ipv4Addr::new(192, 168, 1, 20)));
         assert!(addr.is_none());
         assert!(lines[1].contains("port 5555 to 192.168.1.20"), "{:?}", lines);
-        // with a game code the long explanation is not needed
-        let (_, short) = internet_lines(&failed, 5555, None, true);
-        assert_eq!(short.len(), 1);
-        assert_eq!(code_lines(&relay::Status::Ready("KQ7XM4".into())).0.as_deref(), Some("KQ7-XM4"));
     }
 }

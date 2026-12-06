@@ -1,8 +1,10 @@
 """The penguin sprite sheets, trees, ice pinnacles, igloo, crystals, snow
-mounds, frozen penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
+mounds, towers, frozen penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
 size; and the fish holes (no Blender files) from painted pictures.
 
-    python3 tools/sprites/make_sprites.py BLENDS_DIR [BLENDER_2.79]
+    python3 tools/sprites/make_sprites.py BLENDS_DIR [BLENDER_2.79] [NAME,NAME...]
+
+(the names, if given: only those pictures, like iceblock,icemound,walkice)
 
 BLENDS_DIR holds the original .blend files.  They are from Blender 2.42-2.45
 and need Blender 2.79 (the last with Blender Internal and the old animation
@@ -57,15 +59,21 @@ SHEETS = {
     'workerwalksnow': ('walkanimation_worker_snow', 'outfit', None),
     'unloadsnow': ('unload_worker_snow', 'base', None),
     'workerunloadsnow': ('unload_worker_snow', 'outfit', None),
+    # carrying ice home (from a block or a mound of ice), and putting it down
+    'walkice': ('walkanimation_worker_ice', 'base', None),
+    'workerwalkice': ('walkanimation_worker_ice', 'outfit', None),
+    'unloadice': ('unload_worker_ice', 'base', None),
+    'workerunloadice': ('unload_worker_ice', 'outfit', None),
 }
 
 # an outfit sheet that comes out empty (no cap in its file) is taken from
 # this one instead
-OUTFIT_FALLBACK = {'workerwalksnow': 'workerwalkfish', 'workerunloadsnow': 'workerunloadcrystal'}
+OUTFIT_FALLBACK = {'workerwalksnow': 'workerwalkfish', 'workerunloadsnow': 'workerunloadcrystal',
+                   'workerwalkice': 'workerwalkfish', 'workerunloadice': 'workerunloadcrystal'}
 
 # the snow mounds: 3 x 3 tiles (96 x 96 in the old size), the mound as wide
 # as its tiles and standing on the bottom of them, whatever its camera
-MOUNDS = {'snowmound': 'snowmound', 'snowmound2': 'snowmound2'}
+MOUNDS = {'snowmound': 'snowmound', 'snowmound2': 'snowmound2', 'icemound': 'icemound1'}
 MOUND_SIZE = 96
 
 # picture: (size of the old picture, [(blend file, x, y of its old top left corner, frame)])
@@ -74,8 +82,16 @@ PICTURES = {
     'trees': ((256, 128), [('tree1', 0, -2, 1), ('tree3', 62, -3, 1), ('tree2', 0, 64, 1), ('tree', 64, 64, 1)]),
     'icepinnacles': ((256, 128), [('icespiral', -5, 0, 1), ('icespiral1', 57, 0, 1), ('icespiral2', -12, 67, 1)]),
     'igloo': ((128, 128), [('igloo', 0, 0, 1)]),
+    # the snowballers' tower, finished and going up (same camera as the igloo)
+    'tower': ((128, 256), [('tower', 0, 0, 1)]),
+    'towerbuild': ((128, 256), [('tower2', 0, 0, 1)]),
+    # its roof alone, drawn over the penguins on its deck
+    'towerroof': ((128, 256), [('tower', 0, 0, 1)]),
     'crystal': ((32, 32), [('crystal', 0, -1, 1)]),
     'crystalempty': ((32, 32), [('crystalempty', 0, -1, 1)]),
+    # a block of ice, full and used up
+    'iceblock': ((32, 32), [('ice', 0, 0, 1)]),
+    'iceblockempty': ((32, 32), [('iceempty', 0, 0, 1)]),
     'frozenworker': ((32, 32), [('workerfrozen', 0, 0, 1)]),
     'frozensnowballer': ((32, 32), [('snowballerfrozen', 0, 0, 15)]),
 }
@@ -174,11 +190,15 @@ def mound(blender, blends, tmp, name):
     return img
 
 
+# pictures rendered in another mode than 'base': name: mode
+MODES = {'towerroof': 'above6.5'}
+
+
 def picture(blender, blends, tmp, name):
     (w, h), parts = PICTURES[name]
     img = Image.new('RGBA', (w * SCALE, h * SCALE))
     for blend, x, y, frame in parts:
-        r = render(blender, blends, tmp, blend, 'base', [frame])(frame)
+        r = render(blender, blends, tmp, blend, MODES.get(name, 'base'), [frame])(frame)
         img.alpha_composite(r.crop((max(0, -x * SCALE), max(0, -y * SCALE), r.width, r.height)), (max(0, x * SCALE), max(0, y * SCALE)))
     return img
 
@@ -231,6 +251,30 @@ def walls(blender, blends, tmp, name):
     return img
 
 
+# the tower's pillars: render_tower_parts.py's map of where each shows,
+# cut out of data/tower.png (render that first), side by side
+TOWER_PILLARS = 7
+
+
+def tower_pillars(blender, blends, tmp, name):
+    out = os.path.join(tmp, 'tower-parts')
+    os.makedirs(out, exist_ok=True)
+    blender_run(blender, os.path.join(blends, 'tower.blend'), 'render_tower_parts.py', out, str(SCALE))
+    ids = Image.open(os.path.join(out, 'pillar-ids.png')).convert('RGBA')
+    tower = Image.open(os.path.join(DATA, 'tower.png')).convert('RGBA')
+    w, h = tower.size
+    sheet = Image.new('RGBA', (w * TOWER_PILLARS, h))
+    red, _, _, alpha = ids.split()
+    for n in range(TOWER_PILLARS):
+        want = (n + 1) * 30
+        mask = Image.eval(red, lambda v: 255 if abs(v - want) <= 6 else 0)
+        mask = Image.composite(mask, Image.new('L', mask.size, 0), Image.eval(alpha, lambda a: 255 if a > 128 else 0))
+        part = Image.new('RGBA', (w, h))
+        part.paste(tower, (0, 0), mask)
+        sheet.paste(part, (n * w, 0))
+    return sheet
+
+
 def painted(blender, blends, tmp, name):
     return Image.open(os.path.join(HERE, 'painted', name + '.png')).convert('RGBA').resize((32 * SCALE, 32 * SCALE), Image.LANCZOS)
 
@@ -241,7 +285,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix='snowballz-sprites-')
     made_blends(blender, blends, tmp)
     jobs = ([(sheet, n) for n in SHEETS] + [(picture, n) for n in PICTURES] +
-            [(frozen_outfit, n) for n in FROZEN_OUTFITS] + [(mound, n) for n in MOUNDS] + [(marker, n) for n in MARKERS] + [(painted, n) for n in PAINTED] + [(walls, 'walls')])
+            [(frozen_outfit, n) for n in FROZEN_OUTFITS] + [(mound, n) for n in MOUNDS] + [(marker, n) for n in MARKERS] + [(painted, n) for n in PAINTED] + [(walls, 'walls'), (tower_pillars, 'towerpillars')])
+    if len(sys.argv) > 3:
+        only = sys.argv[3].split(',')
+        jobs = [j for j in jobs if j[1] in only]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for name, img in pool.map(lambda j: (j[1], j[0](blender, blends, tmp, j[1])), jobs):
             img.save(os.path.join(DATA, name + '.png'), optimize=True)

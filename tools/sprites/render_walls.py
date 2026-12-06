@@ -1,14 +1,21 @@
 """Runs inside Blender 2.79: renders the pieces of the snow walls (the cells
-of data/walls.png, see src/wall.rs) with wall.blend's lights, camera angle
-and snow, and the ice of ICE.blend (loser.blend: the ice block).
+of data/walls.png, see src/wall.rs) from wall.blend: its snow block (the
+Cube, with its snow material), lights (as suns), camera angle and ground; and the
+ice of ICE.blend (loser.blend: the ice block).
 
     blender -b wall.blend --python render_walls.py -- ICE.blend OUT SCALE
 
 Writes OUT/ROW-COL.png, each 64*SCALE square.  A cell holds one arm of a
 wall tile, from the tile's middle (at 32, 40 in the cell) towards a
 neighbour: columns E, SE, S, SW, W, NW, N, NE, then the same reaching back
-a little past the middle (for corners).  Rows: snow bricks one, two and
-three courses high, three courses battered, ice, battered ice."""
+a little past the middle (for corners).  Rows: snow one, two and three
+thirds high, full height battered, ice, battered ice.
+
+An arm is one solid block (wall.blend's Cube stretched along it, no
+bevels or gaps), and its snow is laid out by the distance from the tile's
+middle and mirrored for the opposite arm: where two arms meet - in a
+tile's middle, or between two tiles - their snow is the same, so a
+straight wall shows no joins; only its ends are shaded."""
 import bpy, math, random, sys
 from mathutils import Vector
 
@@ -23,28 +30,58 @@ U = 8.82758617401123 / 32
 TILT = math.cos(math.radians(45))  # the camera looks down at 45 degrees
 THICK = 9
 HIGH = 17          # 3 courses (12 pixels high on the screen)
-BRICK = 11
-GAP = 0.6
 ARMS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 
 snow = bpy.data.materials['snow']
-# (its speckles are made for big lumps of snow: faint on bricks)
+# (the snow's speckles laid out along the wall: see uv() below)
 for t in snow.texture_slots:
     if t:
-        t.diffuse_color_factor = 0.25
+        t.texture_coords = 'UV'
+        t.diffuse_color_factor = 0.6
 with bpy.data.libraries.load(ice_file) as (src, dst):
     dst.materials = ['ice']
 ice = dst.materials[0]
+for t in ice.texture_slots:
+    if t and t.texture_coords in ('ORCO', 'GLOBAL', 'OBJECT'):
+        t.texture_coords = 'UV'
 
+# wall.blend's snow block: the shape every arm is made of
+block_mesh = objects['Cube'].data
 objects.remove(objects['Cube'], do_unlink=True)
 # the ground (catching the shadows), where the lights were set up for
 ground = objects['Plane.004']
 BASE = Vector((0, 0, min((ground.matrix_world * Vector(c)).z for c in ground.bound_box)))
-# the light that casts shadows, moved 6 times as far (as bright there):
-# shorter shadows, so a tile's shadow hardly falls on the wall next to it
-lamp = objects['Lamp.006']
-lamp.location = BASE + (lamp.location - BASE) * 6
-lamp.data.distance *= 6
+# wall.blend's lamps turned into suns, each from where it was and as
+# bright as it was at the wall: a point lamp lights the two ends of an arm
+# differently, so the arms of a straight wall didn't match where they met
+OVERHEAD_DIM = 0.75
+FRONT_LOW = 0.45
+lamps = [o for o in objects if o.type == 'LAMP']
+falloff = {o.name: (o.data.energy, o.data.distance, o.data.falloff_type) for o in lamps}
+for o in lamps:
+    energy, distance, kind = falloff[o.name]
+    r = (o.location - BASE).length
+    if kind == 'INVERSE_LINEAR':
+        energy *= distance / (distance + r)
+    # (the lamps share their settings: each gets its own)
+    o.data = o.data.copy()
+    o.data.type = 'SUN'
+    # (the one right overhead, at full strength, washes the top out)
+    d = (o.location - BASE).normalized()
+    o.data.energy = energy * (OVERHEAD_DIM if d.z > 0.97 else 1.0)
+    if d.y < -0.6 and o.data.shadow_method == 'NOSHADOW':
+        # the ones in front, lower: onto the wall's front more than its top
+        # (as near lamps they lit the front about as much as the top)
+        o.location = BASE + Vector((d.x, d.y, d.z * FRONT_LOW)).normalized() * (o.location - BASE).length
+    if o.data.shadow_method != 'NOSHADOW':
+        # the one casting shadows shines straight from the front, so a
+        # tile's shadow falls behind it and not on the tile next to it
+        o.location.x = BASE.x
+    # (the old file gave them a half turn in their delta rotation, which
+    # only counts in quaternion mode)
+    o.delta_rotation_quaternion = (1, 0, 0, 0)
+    o.rotation_mode = 'QUATERNION'
+    o.rotation_quaternion = (o.location - BASE).to_track_quat('Z', 'Y')
 
 cam = scene.camera
 cam.data.type = 'ORTHO'
@@ -64,10 +101,9 @@ render.use_compositing = False
 render.image_settings.file_format = 'PNG'
 render.image_settings.color_mode = 'RGBA'
 
-cube = bpy.data.meshes.new('brick')
-cube.from_pydata([(x, y, z) for x in (0, 1) for y in (-0.5, 0.5) for z in (0, 1)], [],
-                 [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
 made = []
+# the snow's pattern: this many game pixels to one unit of the texture
+PATTERN = 24.0
 
 
 def world(gx, gy):
@@ -76,55 +112,64 @@ def world(gx, gy):
     return Vector((gx * U, -gy * U / TILT, 0))
 
 
-def block(a, b, start, end, z0, z1, material, turn=0.0):
-    """A block along the arm from a to b: from `start` to `end` of the way,
-    z0 to z1 pixels high."""
-    d = b - a
-    o = objects.new('block', cube.copy())
-    o.data.materials.append(material)
-    o.location = BASE + a + d * start + Vector((0, 0, z0 * U))
-    o.rotation_euler = (0, 0, math.atan2(d.y, d.x) + turn)
-    o.scale = (d.length * (end - start), THICK * U, (z1 - z0) * U)
-    bevel = o.modifiers.new('bevel', 'BEVEL')
-    bevel.width = 0.5 * U
-    bevel.segments = 2
+def block(col, d0, d1, z0, z1, material):
+    """A solid block along arm `col` (its direction), from d0 to d1 game
+    pixels from the tile's middle (negative: back past it), z0 to z1
+    pixels high: wall.blend's Cube, stretched there."""
+    dx, dy = ARMS[col % 8]
+    n = math.hypot(dx, dy)
+    along = world(dx / n, dy / n)          # one game pixel along the arm
+    per = along.length / U                 # (game pixels per pixel of ground: 1, or more on a slant)
+    axis = along.normalized()
+    side = Vector((-axis.y, axis.x, 0))
+    # the opposite arms (W, NW, N, NE) are mirror images of E, SE, S, SW:
+    # their snow's "across" runs the same way on the ground
+    flip = -1 if col % 8 >= 4 else 1
+    me = block_mesh.copy()
+    for v in me.vertices:
+        a = d1 if v.co.x > 0 else d0
+        c = (THICK / 2) * (1 if v.co.y > 0 else -1)
+        z = z1 if v.co.z > 0 else z0
+        v.co = BASE + axis * (a * per * U) + side * (c * U) + Vector((0, 0, z * U))
+    # the snow laid out by the distance from the tile's middle
+    if not me.uv_textures:
+        me.uv_textures.new()
+    uv = me.uv_layers.active.data
+    for poly in me.polygons:
+        nrm = poly.normal
+        for li in poly.loop_indices:
+            co = me.vertices[me.loops[li].vertex_index].co - BASE
+            d = co.dot(axis) / (per * U)
+            c = co.dot(side) / U * flip
+            z = co.z / U
+            if abs(nrm.z) > 0.5:
+                u, w = d, c
+            elif abs(nrm.dot(side)) > 0.5:
+                u, w = d, z
+            else:
+                u, w = c, z
+            uv[li].uv = (abs(u) / PATTERN, w / PATTERN)
+    me.materials.clear()
+    me.materials.append(material)
+    o = objects.new('block', me)
     scene.objects.link(o)
     made.append(o)
 
 
 def arm(col, row):
     dx, dy = ARMS[col % 8]
-    n = math.hypot(dx, dy)
-    back = THICK / 2 if col >= 8 else 0
-    a = world(-dx / n * back, -dy / n * back)
-    b = world(dx * 16, dy * 16)
+    reach = 16 * math.hypot(dx, dy)
+    back = -THICK / 2 if col >= 8 else 0
     rnd = random.Random(col * 10 + row)
-    if row >= 4:
-        # ice: one slab; battered, a piece knocked out of its top
-        if row == 4:
-            block(a, b, 0, 1, 0, HIGH, ice)
-        else:
-            cut = rnd.uniform(0.35, 0.65)
-            block(a, b, 0, cut, 0, HIGH, ice)
-            block(a, b, cut, 1, 0, HIGH * rnd.uniform(0.45, 0.65), ice)
+    material = ice if row >= 4 else snow
+    if row in (3, 5):
+        # battered: a piece knocked out of its top
+        cut = rnd.uniform(0.35, 0.65)
+        block(col, back, reach * cut, 0, HIGH, material)
+        block(col, reach * cut, reach, 0, HIGH * rnd.uniform(0.45, 0.65), material)
         return
-    courses = {0: 1, 1: 2}.get(row, 3)
-    length = (b - a).length / U
-    count = max(1, round(length / BRICK))
-    gap = GAP * U / (b - a).length
-    for c in range(courses):
-        z0, z1 = c * HIGH / 3, (c + 1) * HIGH / 3 - GAP
-        cuts = sorted({0, 1} | {min(1, max(0, (i + 0.5 * (c % 2)) / count)) for i in range(1, count + 1)})
-        for s, e in zip(cuts, cuts[1:]):
-            if e - s < 0.05:
-                continue
-            # battered: bricks knocked off the top, the rest askew
-            if row == 3 and c == 2 and rnd.random() < 0.6:
-                continue
-            if row == 3 and c == 1 and rnd.random() < 0.2:
-                continue
-            turn = rnd.uniform(-0.12, 0.12) if row == 3 else 0
-            block(a, b, s + gap, e - gap, z0, z1, snow, turn)
+    high = {0: HIGH / 3, 1: HIGH * 2 / 3}.get(row, HIGH)
+    block(col, back, reach, 0, high, material)
 
 
 for row in range(6):
@@ -133,5 +178,7 @@ for row in range(6):
         render.filepath = '%s/%d-%d.png' % (out, row, col)
         bpy.ops.render.render(write_still=True)
         for o in made:
+            me = o.data
             objects.remove(o, do_unlink=True)
+            bpy.data.meshes.remove(me)
         made.clear()

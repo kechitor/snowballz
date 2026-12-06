@@ -68,6 +68,7 @@ mod sfx;
 mod snowball;
 mod stats;
 mod terrain;
+mod tower;
 mod ttf;
 mod ui;
 mod unit;

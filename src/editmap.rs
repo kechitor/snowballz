@@ -22,6 +22,10 @@ pub enum Res {
     Crystal,
     /// a snow mound's top left tile (it covers `SNOW_SIZE` x `SNOW_SIZE`)
     Snow,
+    /// a block of ice (1 x 1)
+    IceBlock,
+    /// an ice mound's top left tile (`SNOW_SIZE` x `SNOW_SIZE`, like snow)
+    IceMound,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,6 +218,8 @@ impl EditMap {
                             [0, 255, 255, 255] => Res::Fish,
                             [255, 0, 255, 255] => Res::Crystal,
                             c if c == crate::world::SNOW_COLOR && !m.g.ice[i] => Res::Snow,
+                            c if c == crate::world::ICE_COLOR => Res::IceBlock,
+                            c if c == crate::world::ICE_MOUND_COLOR => Res::IceMound,
                             _ => Res::None,
                         };
                     }
@@ -282,12 +288,12 @@ impl EditMap {
             && (y..y + IGLOO_SIZE).all(|yy| (x..x + IGLOO_SIZE).all(|xx| self.mound_at(xx, yy).is_none()))
     }
 
-    /// The snow mound covering tile (x, y): its top left tile's index.
+    /// The (snow or ice) mound covering tile (x, y): its top left tile's index.
     pub fn mound_at(&self, x: i32, y: i32) -> Option<usize> {
         for my in y - SNOW_SIZE + 1..=y {
             for mx in x - SNOW_SIZE + 1..=x {
                 if let Some(i) = self.idx(mx, my) {
-                    if self.g.res[i] == Res::Snow {
+                    if matches!(self.g.res[i], Res::Snow | Res::IceMound) {
                         return Some(i);
                     }
                 }
@@ -296,16 +302,18 @@ impl EditMap {
         None
     }
 
-    /// Put a snow mound with its top left at (x, y): on snow, clear of
-    /// igloos, other mounds and things (which it replaces).
-    pub fn add_mound(&mut self, x: i32, y: i32) -> Result<(), String> {
+    /// Put a mound (`Res::Snow` or `Res::IceMound`) with its top left at
+    /// (x, y): clear of igloos, other mounds and things (which it
+    /// replaces); a snow mound on snow, an ice mound on snow or ice.
+    pub fn add_mound(&mut self, x: i32, y: i32, kind: Res) -> Result<(), String> {
+        let what = if kind == Res::IceMound { "an ice mound" } else { "a snow mound" };
         for yy in y..y + SNOW_SIZE {
             for xx in x..x + SNOW_SIZE {
-                let Some(i) = self.idx(xx, yy) else { return Err("No room for a snow mound there".into()) };
+                let Some(i) = self.idx(xx, yy) else { return Err(format!("No room for {} there", what)) };
                 if self.igloo_at(xx, yy).is_some() || self.mound_at(xx, yy).is_some() {
-                    return Err("No room for a snow mound there".into());
+                    return Err(format!("No room for {} there", what));
                 }
-                if self.g.ice[i] {
+                if kind == Res::Snow && self.g.ice[i] {
                     return Err("Snow mounds stand on snow (paint snow first)".into());
                 }
             }
@@ -318,7 +326,7 @@ impl EditMap {
         }
         self.g.powerups.retain(|&(_, px, py)| !(px >= x && py >= y && px < x + SNOW_SIZE && py < y + SNOW_SIZE));
         let i = self.idx(x, y).unwrap();
-        self.g.res[i] = Res::Snow;
+        self.g.res[i] = kind;
         Ok(())
     }
 
@@ -427,6 +435,8 @@ impl EditMap {
                         Res::Fish => [0, 255, 255, 255],
                         Res::Crystal => [255, 0, 255, 255],
                         Res::Snow => crate::world::SNOW_COLOR,
+                        Res::IceBlock => crate::world::ICE_COLOR,
+                        Res::IceMound => crate::world::ICE_MOUND_COLOR,
                     },
                 );
             }
@@ -659,10 +669,21 @@ mod tests {
         m.add_igloo(30, 30).unwrap();
         let i = m.idx(20, 5).unwrap();
         m.g.res[i] = Res::Crystal;
-        m.add_mound(20, 12).unwrap();
-        assert!(m.add_mound(21, 13).is_err()); // on the first one
-        assert!(m.add_mound(2, 2).is_err()); // on an igloo
+        m.add_mound(20, 12, Res::Snow).unwrap();
+        assert!(m.add_mound(21, 13, Res::Snow).is_err()); // on the first one
+        assert!(m.add_mound(2, 2, Res::Snow).is_err()); // on an igloo
         assert_eq!(m.mound_at(22, 14), m.idx(20, 12));
+        // ice: a block, and a mound (which may stand on ice, unlike snow)
+        let ib = m.idx(25, 5).unwrap();
+        m.g.res[ib] = Res::IceBlock;
+        for (x, y) in [(10, 20), (11, 20), (12, 20)] {
+            let t = m.idx(x, y).unwrap();
+            m.g.ice[t] = true;
+        }
+        assert!(m.add_mound(10, 20, Res::Snow).is_err()); // snow on ice
+        m.add_mound(10, 20, Res::IceMound).unwrap();
+        assert!(m.add_mound(11, 21, Res::Snow).is_err()); // on the ice mound
+        assert_eq!(m.mound_at(12, 22), m.idx(10, 20));
         let (a, b) = (m.idx(10, 10).unwrap(), m.idx(11, 10).unwrap());
         m.g.ice[a] = true;
         m.g.height[b] = 200;
@@ -677,6 +698,8 @@ mod tests {
         assert_eq!(back.g.igloos, vec![(3, 3), (30, 30)]);
         assert_eq!(back.g.res[i], Res::Crystal);
         assert_eq!(back.g.res[m.idx(20, 12).unwrap()], Res::Snow);
+        assert_eq!(back.g.res[ib], Res::IceBlock);
+        assert_eq!(back.g.res[m.idx(10, 20).unwrap()], Res::IceMound);
         assert!(back.g.ice[m.idx(10, 10).unwrap()]);
         assert_eq!(back.g.height[m.idx(11, 10).unwrap()], 200);
         assert_eq!(back.g.powerups, vec![(Power::Range, 20, 20)]);

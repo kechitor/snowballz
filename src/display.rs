@@ -99,14 +99,17 @@ fn draw_unit(w: &mut World, ui: usize, dt: f64) {
                 Some(h) => format!("workerwalk{}", h),
                 None => format!("{}{}", u.kind.name(), s),
             };
-            let f = if s == "walk" && !u.moving { 10 } else { frame };
+            let f = if s == "walk" && !u.moving && !crate::tower::deck_walking(w, ui) { 10 } else { frame };
             (p.get(s.as_str()).map(|x| x.get(f, dir)), p.get(o.as_str()).map(|x| x.get(f, dir)))
         }
     };
+    // (up on a tower: in front of it)
+    let up = crate::tower::draw_depth(w, ui);
     if u.selected {
-        w.draw_buffer.push(Rendered::tex(w.tex.selected, x, y, 1, [1.0; 4]));
+        let sk = (1, up.map(|d| d - 0.0005).unwrap_or(y + 32.0), -x);
+        w.draw_buffer.push(Rendered { key: sk, item: DrawItem::Tex { tex: w.tex.selected, x, y, color: [1.0; 4] } });
     }
-    let key = (1, y + 32.0, -x);
+    let key = (1, up.unwrap_or(y + 32.0), -x);
     if let Some(t) = tex {
         w.draw_buffer.push(Rendered { key, item: DrawItem::Tex { tex: t, x, y, color: tint([1.0; 4]) } });
     }
@@ -129,6 +132,10 @@ fn draw_unit(w: &mut World, ui: usize, dt: f64) {
         let fk = (1, y + 32.0 + 0.01, -x);
         let item = DrawItem::Tex { tex: w.tex.frozen_flag, x: x + 22.0, y: y - 6.0, color: [color[0], color[1], color[2], 1.0] };
         w.draw_buffer.push(Rendered { key: fk, item });
+    }
+    // (behind a tower's roof, or climbing inside: nothing over it)
+    if !crate::tower::extras_shown(w, ui) {
+        return;
     }
     for e in &u.emblems {
         let et = gfx::texture(&e.image_name);
@@ -170,7 +177,7 @@ fn sheet_name(w: &World, u: &Unit) -> Option<String> {
         State::Throwing => "throwing".into(),
         State::GettingSnowball => "getting_snowball".into(),
         // (snow is dug out with the crystal pick, like walls are built)
-        State::Gathering if matches!(gathered(w, u), Some(ResKind::Crystal | ResKind::Snow)) || wall_worked(w, u).is_some() => "gatheringcrystal".into(),
+        State::Gathering if matches!(gathered(w, u), Some(ResKind::Crystal | ResKind::Snow | ResKind::Ice | ResKind::IceMound)) || wall_worked(w, u).is_some() || u.build_tower.is_some() || crate::tower::at(w, u.x + u.direction.0, u.y + u.direction.1).is_some() => "gatheringcrystal".into(),
         State::Gathering => "gathering".into(),
         _ if u.kind == UnitKind::Worker && u.holding.is_some() => format!("walk{}", u.holding.unwrap().name()),
         _ => "walk".into(),
@@ -213,9 +220,9 @@ fn gather_ring(kind: ResKind) -> Option<GatherRing> {
         // (the hole is painted high in its tile: down to where the feet of
         // the penguins round it are)
         ResKind::Fish => Some(GatherRing { offset: (-1.0, 12.0), flat: true, centre: (17.7, 13.9), ring: (29.0, 27.0, 33.0), line: true }),
-        ResKind::Crystal => Some(GatherRing { offset: (0.0, 0.0), flat: false, centre: (16.3, 21.0), ring: (30.0, 24.0, 30.0), line: false }),
+        ResKind::Crystal | ResKind::Ice => Some(GatherRing { offset: (0.0, 0.0), flat: false, centre: (16.3, 21.0), ring: (30.0, 24.0, 30.0), line: false }),
         // (the penguins gather round its edge tiles: see gather_spot)
-        ResKind::Snow => None,
+        ResKind::Snow | ResKind::IceMound => None,
         // anything new to gather: round the middle of its tile
         k if k.gatherable() => Some(GatherRing { offset: (0.0, 0.0), flat: false, centre: (16.0, 20.0), ring: (30.0, 24.0, 30.0), line: false }),
         _ => None,
@@ -240,11 +247,18 @@ fn gather_spot(w: &World, u: &Unit, x: f64, y: f64, feet: Option<(f64, f64)>) ->
     }
     let feet = feet?;
     let (dx, dy) = u.direction;
+    // building a tower: round the foot of its scaffolding
+    if let Some((spot, centre)) = crate::tower::build_spot(w, u) {
+        let (sx, sy) = (spot.0 - (x + feet.0), spot.1 - (y + feet.1));
+        let l = (sx * sx + sy * sy).sqrt();
+        let m = if l > 40.0 { 40.0 / l } else { 1.0 };
+        return Some(GatherSpot { aim: (sx * m, sy * m), centre, line: false });
+    }
     let ti = w.tile_index(u.x + dx, u.y + dy)?;
     let (centre, ring, line) = match w.tiles[ti].resource {
         // a snow mound: round the tile of it the penguin faces, like
         // round a crystal (more of them fit round its edge)
-        Some(r) if w.resources[r].kind == ResKind::Snow => {
+        Some(r) if matches!(w.resources[r].kind, ResKind::Snow | ResKind::IceMound) => {
             let (tx, ty) = (u.x + dx, u.y + dy);
             let g = gather_ring(ResKind::Crystal)?;
             (((tx * 32 + 16) as f64, (ty * 32 + 22) as f64 - w.elevation(tx, ty) * ELEV_MULT), g.ring, false)
@@ -338,6 +352,9 @@ fn draw_building(w: &mut World, bi: usize) {
         if b.storage[2] != 0 {
             s.push(format!("snow: {}", b.storage[2]));
         }
+        if b.storage[3] != 0 {
+            s.push(format!("ice: {}", b.storage[3]));
+        }
         w.stat_font.render(x, marker_y + 25.0, &s.join("  "), [0.0, 0.0, 0.0, 1.0]);
     }
 }
@@ -358,8 +375,8 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
             s.time = 0;
             if w.is_server() {
                 for r in 0..w.resources.len() {
-                    // (snow mounds never run out)
-                    if w.resources[r].kind == ResKind::Snow {
+                    // (snow and ice mounds never run out)
+                    if w.resources[r].kind.endless() {
                         continue;
                     }
                     let q = w.rng.randint(5, 10);
@@ -429,6 +446,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
 
     let view4 = (v.x, v.y, vw, vh);
     crate::wall::draw(w, view4);
+    crate::tower::draw(w, view4);
     let detail = settings::option_int("snowballdetail");
     if detail >= 2 {
         w.imprints.snowball.draw(now, view4);
@@ -455,7 +473,12 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
         }
         unit::move_unit(w, ui);
         unit::animate(w, ui, dt as f64);
+        crate::tower::animate_on_top(w, ui);
         let (cx, cy) = w.units[ui].sprite_xy(gfx::time());
+        // (climbing up or down inside a tower: out of sight)
+        if crate::tower::hidden(w, ui) {
+            continue;
+        }
         if cx + 64.0 > v.x && cx < v.x + vw + 64.0 && cy + 64.0 > v.y && cy < v.y + vh + 64.0 {
             draw_unit(w, ui, dt as f64);
         }
@@ -508,6 +531,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     }
 
     crate::wall::draw_bars(w, view4);
+    crate::tower::draw_labels(w, view4);
     w.imprints.moves.draw(now, view4);
     w.imprints.run_moves.draw(now, view4);
     w.imprints.gather_moves.draw(now, view4);

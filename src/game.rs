@@ -804,7 +804,7 @@ impl Game {
             }
         }
         if elapsed > 4000 && std::env::var("SNOWBALLZ_WALL_TEST").is_ok() && !self.hooks.wall_test_done {
-            // test hook: (hosting) crystal for me, finished walls around
+            // test hook: (hosting) ice for me, finished walls around
             // the other igloos, and my snowballers sent at the nearest one;
             // (a player) my workers sent to build a wall by my igloo
             self.hooks.wall_test_done = true;
@@ -822,6 +822,12 @@ impl Game {
             // then a wall planned with it
             if let Some(w) = self.world.as_mut() {
                 unit::snow_test(w, elapsed);
+            }
+        }
+        if std::env::var("SNOWBALLZ_ICE_TEST").is_ok() && self.is_server() {
+            // test hook: my workers sent to the ice blocks or mounds
+            if let Some(w) = self.world.as_mut() {
+                unit::ice_test(w, elapsed);
             }
         }
         if std::env::var("SNOWBALLZ_PATH_TEST").is_ok() && self.is_server() {
@@ -930,6 +936,12 @@ impl Game {
                 crate::wall::test_rings(w, elapsed);
             }
         }
+        if std::env::var("SNOWBALLZ_TOWER_TEST").is_ok() && self.is_server() {
+            // test hook: a tower built, manned and (maybe) taken
+            if let Some(w) = self.world.as_mut() {
+                crate::tower::test(w, elapsed);
+            }
+        }
         if std::env::var("SNOWBALLZ_HUNT_TEST").is_ok() && self.is_server() {
             // test hook: my snowballers sent after the nearest enemy penguin
             if let Some(w) = self.world.as_mut() {
@@ -1007,6 +1019,7 @@ impl Game {
         crate::unit::regen_tick(w);
         crate::alliance::tick(w);
         crate::wall::tick(w);
+        crate::tower::tick(w);
         // (each computer player thinks at its level's pace: see ai::run)
         if now > s.last_ai_tick.wrapping_add(250) {
             s.last_ai_tick = now;
@@ -1718,7 +1731,7 @@ fn send_match_state(w: &mut World, c: ConnId, player: Option<Pid>) {
         if let Some(n) = b.loadout {
             out.push(Msg::Loadout { building_id: i as u16, snowballers: n });
         }
-        out.push(Msg::BuildingStorage { building_id: i as u16, fish: net::clamp_i16(b.storage[0] as f64), crystal: net::clamp_i16(b.storage[1] as f64), snow: net::clamp_i16(b.storage[2] as f64) });
+        out.push(Msg::BuildingStorage { building_id: i as u16, fish: net::clamp_i16(b.storage[0] as f64), crystal: net::clamp_i16(b.storage[1] as f64), snow: net::clamp_i16(b.storage[2] as f64), ice: net::clamp_i16(b.storage[3] as f64) });
         if b.jeopardy {
             out.push(crate::world::siege_msg(i, b, w.now()));
         }
@@ -1773,6 +1786,7 @@ fn send_match_state(w: &mut World, c: ConnId, player: Option<Pid>) {
     }
     crate::alliance::send_state_to(w, c);
     crate::wall::send_state_to(w, c);
+    crate::tower::send_state_to(w, c);
     crate::ai::send_levels_to(w, c);
     // (a match that already runs: straight in)
     if w.started {
@@ -1908,9 +1922,9 @@ fn client_message(w: &mut World, m: Msg) {
                 b.siege_counts = counts.chunks_exact(2).map(|c| (c[0], c[1])).collect();
             }
         }
-        Msg::BuildingStorage { building_id, fish, crystal, snow } => {
+        Msg::BuildingStorage { building_id, fish, crystal, snow, ice } => {
             if let Some(b) = w.buildings.get_mut(building_id as usize) {
-                b.storage = [fish as i32, crystal as i32, snow as i32];
+                b.storage = [fish as i32, crystal as i32, snow as i32, ice as i32];
             }
         }
         Msg::DmoHidden { dmo_id, hidden } => {

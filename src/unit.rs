@@ -108,7 +108,7 @@ fn try_direction(w: &mut World, ui: usize, d: (i32, i32)) -> bool {
         w.units[ui].state = State::InBuilding;
     }
     // (a wall going up: only on the way round walls, never to stay)
-    if w.tiles[ti].resource.is_some() || crate::wall::solid(w, ti) || (!on_path && crate::wall::in_the_way(w, ti)) {
+    if w.tiles[ti].resource.is_some() || crate::wall::solid(w, ti) || crate::tower::blocks(w, ti) || (!on_path && crate::wall::in_the_way(w, ti)) {
         return false;
     }
     // no slipping between the ends of a diagonal wall
@@ -336,23 +336,35 @@ fn stray(w: &mut World, ui: usize) -> Step {
         }
         _ => {}
     }
+    // up on a tower, going up one, building one
+    if let Some(s) = crate::tower::unit_step(w, ui) {
+        return s;
+    }
 
     let kind = w.units[ui].kind;
     let cfg = w.unit_cfg(kind);
     if w.units[ui].warmth < 5 {
-        // too cold: clear the job and go home
+        // too cold: put the job aside and go to the nearest of its
+        // player's igloos (not all the way back to its own) to warm up
+        let ig = cold_igloo(w, ui);
         let u = &mut w.units[ui];
+        match &mut u.cold_job {
+            Some(j) => j.igloo = ig,
+            None => {
+                u.cold_job = Some(ColdJob { target_pos: u.target_pos, target_resource: u.target_resource, stray_range: u.stray_range, igloo: ig });
+            }
+        }
         u.state = State::Stray;
         u.gathering_from = None;
         u.target_resource = None;
         u.target_pos = None;
-        let ig = u.igloo;
         if igloo::can_enter(w, ig, ui) && w.units[ui].go_to_building() != Some(ig) {
             // a new way home: forget the tiles walked so far
             w.units[ui].last_tiles.clear();
             w.units[ui].set_go_to_building(Some(ig));
         }
     } else {
+        resume_job(w, ui);
         if w.units[ui].state == State::GettingSnowball {
             if w.units[ui].counter.wrapping_add(reload_ms(w, ui, cfg.create_snowball_time)) <= w.now() {
                 w.units[ui].snowballs += 1;
@@ -378,11 +390,11 @@ fn stray(w: &mut World, ui: usize) -> Step {
             let kind = w.resources[r].kind;
             if w.units[ui].counter.wrapping_add(gather_time(cfg.gather_time, kind)) <= w.now() {
                 // finished gathering (a snow mound never runs out)
-                if kind != ResKind::Snow {
+                if !kind.endless() {
                     w.set_quantity(r, q - 1);
                 }
                 let u = &mut w.units[ui];
-                u.holding = Some(kind);
+                u.holding = Some(kind.carried());
                 u.gathering_from = None;
                 u.target_resource = None;
                 u.state = State::Stray;
@@ -447,7 +459,7 @@ pub fn direction_to_tile(w: &World, ui: usize, tx: i32, ty: i32) -> (i32, i32) {
     ((tx - u.x).signum(), (ty - u.y).signum())
 }
 
-fn throw_snowball(w: &mut World, ui: usize, target: usize) {
+pub fn throw_snowball(w: &mut World, ui: usize, target: usize) {
     let s = Snowball::throw_at_target(w, ui, target);
     if throw_log() {
         let (tx, ty) = (w.units[target].x, w.units[target].y);
@@ -611,15 +623,84 @@ fn stray_at_igloo(w: &mut World, ui: usize, force: bool) -> Step {
     }
 }
 
+/// Warm enough (out of an igloo, or warmed up on the way to it) to go
+/// back to the job it left: not straight away on the way there, though,
+/// unless it has warmed up this much.
+const RESUME_WARMTH: i32 = 7;
+
+/// The igloo a cold penguin goes to: the one it is already heading for
+/// while it can still go in, else the nearest finished igloo of its
+/// player (its own igloo on a tie, or when it has none other).
+fn cold_igloo(w: &World, ui: usize) -> usize {
+    let u = &w.units[ui];
+    if let Some(j) = u.cold_job {
+        if w.buildings[j.igloo].player == w.igloo_player(ui) && igloo::can_enter(w, j.igloo, ui) {
+            return j.igloo;
+        }
+    }
+    let home = u.igloo;
+    let player = w.igloo_player(ui);
+    if player.is_none() {
+        return home;
+    }
+    let me = (u.x, u.y);
+    let mut best = (dist((w.buildings[home].x, w.buildings[home].y), me), home);
+    for (bi, b) in w.buildings.iter().enumerate() {
+        if b.player != player || b.construction < 100 || !igloo::can_enter(w, bi, ui) {
+            continue;
+        }
+        let d = dist((b.x, b.y), me);
+        if d < best.0 {
+            best = (d, bi);
+        }
+    }
+    best.1
+}
+
+/// (host) A penguin that went to warm up takes its job up again once it is
+/// warm: where it was sent, the resource it worked on.  A new order (see
+/// `set_job`) replaces the old job.
+fn resume_job(w: &mut World, ui: usize) {
+    let Some(j) = w.units[ui].cold_job else { return };
+    let heading = w.units[ui].go_to_building() == Some(j.igloo);
+    if heading && w.units[ui].warmth < RESUME_WARMTH {
+        // still on its way to warm up
+        return;
+    }
+    let ok_res = j.target_resource.filter(|&r| w.resources[r].quantity > 0);
+    let u = &mut w.units[ui];
+    u.cold_job = None;
+    if heading {
+        u.set_go_to_building(None);
+    }
+    if u.target_pos.is_none() && j.target_pos.is_some() {
+        u.target_pos = j.target_pos;
+        u.stray_range = j.stray_range;
+        u.last_tiles.clear();
+    }
+    if u.target_resource.is_none() && u.holding.is_none() {
+        u.target_resource = ok_res;
+    }
+}
+
 /// Give a penguin a job: walk to `pos`, gather there or enter a building.
 pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_size: usize) {
     let Some(ti) = w.tile_index(pos.0, pos.1) else { return };
     if matches!(w.units[ui].state, State::Entering | State::InBuilding) {
         return;
     }
+    // up on a tower: sent to it again it stays, anywhere else it climbs
+    // down first (then goes)
+    if let Some(t) = w.units[ui].tower {
+        if crate::tower::at(w, pos.0, pos.1) == Some(t) {
+            return;
+        }
+        crate::tower::request_leave(w, ui, None);
+    }
     let u = &mut w.units[ui];
-    // a new order calls off a class change
+    // a new order calls off a class change, and the job it left to warm up
     u.switch_pending = false;
+    u.cold_job = None;
     u.run_mode = run_mode;
     u.last_tiles.clear();
     u.set_go_to_building(None);
@@ -628,6 +709,8 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
     u.wall_spot = None;
     u.wall_target = None;
     u.hunt = None;
+    u.go_tower = None;
+    u.build_tower = None;
     if u.state == State::Gathering {
         u.state = State::Stray;
     }
@@ -650,6 +733,12 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
             u.wall_target = Some(wi);
             u.target_pos = Some(pos);
             u.stray_range = 1;
+            return;
+        }
+    }
+    // a tower: snowballers go up it, workers build it
+    if let Some(t) = crate::tower::at(w, pos.0, pos.1) {
+        if crate::tower::order(w, ui, t) {
             return;
         }
     }
@@ -677,7 +766,7 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
     } else {
         // (a power-up: right onto it; a tile nobody can stand on: next to it)
         let powerup = crate::plugins::powerups_on_ground(w).contains(&pos);
-        let blocked = w.tiles[ti].resource.is_some() || crate::wall::in_the_way(w, ti) || w.dmos.iter().any(|o| o.obstruction && o.position == pos);
+        let blocked = w.tiles[ti].resource.is_some() || crate::wall::in_the_way(w, ti) || crate::tower::blocks(w, ti) || w.dmos.iter().any(|o| o.obstruction && o.position == pos);
         let u = &mut w.units[ui];
         u.target_pos = Some(pos);
         u.stray_range = if powerup { 0 } else { ((group_size / 3) as i32).clamp(0, 3) };
@@ -739,6 +828,52 @@ pub fn snow_test(w: &mut World, elapsed: u32) {
     }
 }
 
+/// Test hook (SNOWBALLZ_ICE_TEST=block or =mound): my workers sent to the
+/// blocks or the mounds of ice; every 2 s my ice and what they do.
+pub fn ice_test(w: &mut World, elapsed: u32) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(2000);
+    static SENT: AtomicBool = AtomicBool::new(false);
+    if elapsed < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(elapsed + 2000, Ordering::Relaxed);
+    let Some(me) = w.me else { return };
+    let kind = if std::env::var("SNOWBALLZ_ICE_TEST").is_ok_and(|v| v == "mound") { ResKind::IceMound } else { ResKind::Ice };
+    let workers: Vec<usize> = (0..w.units.len()).filter(|&u| w.igloo_player(u) == Some(me) && w.units[u].kind == UnitKind::Worker).collect();
+    if !SENT.swap(true, Ordering::Relaxed) {
+        let found: Vec<(i32, i32, i32)> = w.resources.iter().filter(|r| r.kind == kind).map(|r| (w.tiles[r.tile].x, w.tiles[r.tile].y, r.quantity)).collect();
+        println!("ICETEST {:?} {:?} gather_time={}", kind, found, gather_time(w.worker_cfg.gather_time, kind));
+        for &u in &workers {
+            disban(w, u);
+            w.units[u].target_pos = None;
+            w.units[u].going_for = Some(kind);
+        }
+        if let Some(&(x, y, _)) = found.first() {
+            crate::ctrl::look_at(w, (x * 32 + 48) as f64, (y * 32 + 48) as f64);
+        }
+        return;
+    }
+    let ice: i32 = (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(me)).map(|b| w.num_storage(b, ResKind::Ice)).sum();
+    let gathering = workers.iter().filter(|&&u| w.units[u].state == State::Gathering).count();
+    let carrying = workers.iter().filter(|&&u| w.units[u].holding == Some(ResKind::Ice)).count();
+    let q: Vec<i32> = w.resources.iter().filter(|r| r.kind == kind).map(|r| r.quantity).collect();
+    println!("ICETEST t={} ice={} gathering={} carrying={} q={:?}", elapsed, ice, gathering, carrying, q);
+    // (once there is ice: a finished snow wall of 8 by my igloo, and an ice
+    // upgrade on it, paid with ice and not crystal)
+    static UPGRADED: AtomicBool = AtomicBool::new(false);
+    if ice >= 1 && !UPGRADED.swap(true, Ordering::Relaxed) {
+        let Some((bx, by)) = w.buildings.iter().find(|b| b.player == Some(me)).map(|b| (b.x, b.y)) else { return };
+        let tiles: Vec<(i32, i32)> = (0..8).map(|i| (bx - 2 + i, by + 7)).collect();
+        crate::wall::test_build(w, Some(me), &tiles, (0, 1));
+        let walls: Vec<usize> = (0..w.walls.len()).filter(|&i| w.walls[i].alive && tiles.contains(&(w.walls[i].x, w.walls[i].y))).collect();
+        let crystal_before = (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(me)).map(|b| w.num_storage(b, ResKind::Crystal)).sum::<i32>();
+        let (started, poor) = crate::wall::upgrade(w, Some(me), &walls, &workers);
+        let crystal_after: i32 = (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(me)).map(|b| w.num_storage(b, ResKind::Crystal)).sum();
+        println!("ICETEST upgrade: {} walls, {} started, {} without ice; ice {} -> {}, crystal {} -> {}", walls.len(), started, poor, ice, crate::wall::ice_of(w, me), crystal_before, crystal_after);
+    }
+}
+
 /// Test hook (SNOWBALLZ_HUNT_TEST): my snowballers sent after the nearest
 /// enemy penguin, then how the chase goes.
 pub fn hunt_test(w: &mut World, elapsed: u32) {
@@ -776,7 +911,7 @@ fn hunt_target_ok(w: &World, ui: usize, o: usize) -> bool {
     let Some(ou) = w.units.get(o) else { return false };
     let mine = w.igloo_player(ui);
     let theirs = w.igloo_player(o);
-    theirs != mine && !crate::alliance::allied(w, mine, theirs) && ou.warmth > 0 && !matches!(ou.state, State::InBuilding | State::Entering)
+    theirs != mine && !crate::alliance::allied(w, mine, theirs) && ou.warmth > 0 && !matches!(ou.state, State::InBuilding | State::Entering) && crate::tower::can_hit(w, Some(ui), o)
 }
 
 /// Chasing the penguin it was sent after: throw when in range, else keep
@@ -815,6 +950,8 @@ pub fn disban(w: &mut World, ui: usize) {
     u.wall_spot = None;
     u.wall_target = None;
     u.hunt = None;
+    u.go_tower = None;
+    u.build_tower = None;
     u.going_for = None;
     u.target_resource = None;
     u.gathering_from = None;
@@ -1037,7 +1174,7 @@ pub fn height_bonus(here: f64, there: f64) -> f64 {
     ((here - there) / HEIGHT_PER_TILE).clamp(-HEIGHT_MALUS_MAX, HEIGHT_BONUS_MAX)
 }
 
-fn enemies_in_range(w: &World, ui: usize) -> Vec<usize> {
+pub fn enemies_in_range(w: &World, ui: usize) -> Vec<usize> {
     let u = &w.units[ui];
     let mine = w.buildings[u.igloo].player;
     let range = plugins::throw_range(w, ui);
@@ -1048,7 +1185,8 @@ fn enemies_in_range(w: &World, ui: usize) -> Vec<usize> {
     for o in w.units_within(u.x, u.y, (range + HEIGHT_BONUS_MAX).ceil() as i32 + 1) {
         let ou = &w.units[o];
         let theirs = w.buildings[ou.igloo].player;
-        if theirs != mine && !crate::alliance::allied(w, mine, theirs) && ou.warmth > 0 && ou.state != State::InBuilding {
+        // (up on a tower: out of reach from the ground)
+        if theirs != mine && !crate::alliance::allied(w, mine, theirs) && ou.warmth > 0 && ou.state != State::InBuilding && crate::tower::can_hit(w, Some(ui), o) {
             let r = range + height_bonus(here, w.elevation(ou.x, ou.y)) + 0.5;
             let (dx, dy) = ((ou.x - u.x) as f64, (ou.y - u.y) as f64);
             if dx * dx + dy * dy <= r * r {
@@ -1066,6 +1204,10 @@ pub fn detect_hit(w: &mut World, ui: usize, end_tile: usize, start_tile: Option<
     let (ux, uy) = (w.units[ui].x, w.units[ui].y);
     // an ally's snowball (thrown at somebody else) doesn't hurt
     if thrower.is_some_and(|t| crate::alliance::allied(w, w.igloo_player(t), w.igloo_player(ui))) {
+        return 0;
+    }
+    // up on a tower: only another tower's penguins reach it
+    if !crate::tower::can_hit(w, thrower, ui) {
         return 0;
     }
     // a direct hit takes 3 warmth, a near miss 1; with the defense
@@ -1319,9 +1461,15 @@ fn worker_work(w: &mut World, ui: usize) -> Step {
     stray_at_igloo(w, ui, false)
 }
 
-/// How long gathering takes: snow is quicker.
+/// How long gathering takes: snow is quickest, then a block of ice, then
+/// crystal (the base time), then an ice mound.
 pub fn gather_time(base: u32, kind: ResKind) -> u32 {
-    if kind == ResKind::Snow { base / SNOW_GATHER_DIV } else { base }
+    match kind {
+        ResKind::Snow => base / SNOW_GATHER_DIV,
+        ResKind::Ice => (base as u64 * crate::world::ICE_GATHER_PCT as u64 / 100) as u32,
+        ResKind::IceMound => (base as u64 * crate::world::ICE_MOUND_GATHER_PCT as u64 / 100) as u32,
+        _ => base,
+    }
 }
 
 /// The tile of a resource to walk to: for a snow mound, its tile nearest

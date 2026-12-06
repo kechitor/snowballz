@@ -107,7 +107,7 @@ animations and materials). BLENDS_DIR is the folder with those files;
 `crystalempty.blend`, `snowballerfrozen.blend`, `smallcrystalrush.blend` and
 `whiteforest.blend` are made there from the originals when missing.
 
-* The penguin sprite sheets, trees, ice pinnacles, igloo, crystals, frozen
+* The penguin sprite sheets, trees, ice pinnacles, igloo, towers, crystals, frozen
   penguins (with their outfits in the team colour), markers and snow walls,
   at 4 times the old size; the fish holes, which have no Blender files, are
   painted pictures (`tools/sprites/painted/`):
@@ -199,7 +199,14 @@ lists who and where), `SNOWBALLZ_STOP_TEST=1` (my penguins stopped with
 O, then a wall planned through one of them: does it get built, and from
 which side do the builders work? how often do the stopped snowballers
 step? `=nowall`: no wall; `=idle`: no orders and no wall, to compare), `SNOWBALLZ_SNOW_TEST=1` (my workers sent to the snow mounds: my snow
-every 2 s, then a wall planned with it; `=2` also lists each worker),
+every 2 s, then a wall planned with it; `=2` also lists each worker), `SNOWBALLZ_ICE_TEST=block` / `=mound` (my workers sent to the
+blocks or the mounds of ice: my ice every 2 s, then an ice upgrade paid
+with the first ice),
+`SNOWBALLZ_TOWER_TEST=1` (my workers build a tower by my igloo, my
+snowballers go up it; `=take`: then 3 enemy snowballers go up and fight
+them on the deck, `=demo`: the same with my other snowballers sent away,
+`=fail`: just 1 goes up, `=down`: mine come down), `SNOWBALLZ_TOWER_LOG=1` (towers taken, invaders
+thrown out),
 `SNOWBALLZ_THROW_LOG=1`, `SNOWBALLZ_SIEGE_LOG=1` (each
 change of an igloo's invasion: the penguins inside per team, the team in
 the lead, the takeover's progress; and how it ended).

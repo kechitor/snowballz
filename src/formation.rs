@@ -114,7 +114,7 @@ pub fn order(w: &mut World, units: &[usize], pos: (i32, i32), run_mode: bool) {
     let n = units.len();
     let (form, rest): (Vec<usize>, Vec<usize>) = units.iter().partition(|&&u| in_formation(w, u) && !matches!(w.units[u].state, State::Entering | State::InBuilding));
     // an igloo, a wall or a penguin clicked: that's a job, not a place
-    let plain_ground = w.tile(pos.0, pos.1).is_some_and(|t| t.building.is_none())
+    let plain_ground = w.tile(pos.0, pos.1).is_some_and(|t| t.building.is_none() && t.tower.is_none())
         && crate::wall::at(w, pos.0, pos.1).is_none()
         && !(0..w.units.len()).any(|o| (w.units[o].x, w.units[o].y) == pos && !units.contains(&o));
     if form.len() < 2 || !plain_ground {

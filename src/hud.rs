@@ -27,7 +27,7 @@ pub fn selected_counts(w: &World) -> (usize, usize) {
 /// The strip's height (the alert goes under it).
 const STRIP_H: f64 = 44.0;
 
-/// Top left: my fish, crystal, snow and penguins.
+/// Top left: my fish, crystal, snow, ice and penguins.
 pub fn draw_resources(w: &World) {
     let Some(me) = w.me else { return };
     let mine = |kind: ResKind| -> i32 { (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(me)).map(|b| w.num_storage(b, kind)).sum() };
@@ -36,6 +36,7 @@ pub fn draw_resources(w: &World) {
         (Icon::Fish, mine(ResKind::Fish).to_string(), "fish", glass::ICE),
         (Icon::Crystal, mine(ResKind::Crystal).to_string(), "crystal", glass::GOLD),
         (Icon::Snow, mine(ResKind::Snow).to_string(), "snow", glass::TEXT),
+        (Icon::Ice, mine(ResKind::Ice).to_string(), "ice", glass::ICE),
         (Icon::Penguin, penguins.to_string(), "penguins", glass::TEXT),
     ];
     let (big, small) = (w.chat_font, w.stat_font);
@@ -77,6 +78,8 @@ pub enum PanelClick {
     TakeDown,
     SwitchClass,
     Formation,
+    Tower,
+    LeaveTower,
     Nothing,
 }
 
@@ -121,10 +124,14 @@ fn bar(w: &World) -> Option<Bar> {
         x += ACTION_W + 8.0;
     }
     if workers > 0 {
-        for a in [PanelClick::SnowWall, PanelClick::IceWall, PanelClick::TakeDown] {
+        for a in [PanelClick::SnowWall, PanelClick::IceWall, PanelClick::TakeDown, PanelClick::Tower] {
             actions.push((x, ACTION_W, a));
             x += ACTION_W + 8.0;
         }
+    }
+    if w.selected.iter().any(|&u| w.units[u].tower.is_some()) {
+        actions.push((x, ACTION_W + 12.0, PanelClick::LeaveTower));
+        x += ACTION_W + 12.0 + 8.0;
     }
     actions.push((x, 100.0, PanelClick::SwitchClass));
     x += 100.0 + PAD;
@@ -140,10 +147,12 @@ fn action_text(a: PanelClick) -> (&'static str, &'static str, String) {
     match a {
         PanelClick::Disband => ("O", "Stop", String::new()),
         PanelClick::SnowWall => ("B", "Snow wall", format!("{} snow / tile", crate::wall::SNOW_PER_TILE)),
-        PanelClick::IceWall => ("U", "Ice wall", format!("1 crystal / {}", crate::wall::ICE_TILES)),
+        PanelClick::IceWall => ("U", "Ice upgrade", format!("1 ice / {}", crate::wall::ICE_TILES)),
         PanelClick::TakeDown => ("T", "Take down", "wall tiles".into()),
         PanelClick::SwitchClass => ("X", "Change class", format!("{} fish each", crate::unit::SWITCH_FISH)),
         PanelClick::Formation => ("F", "Formation", String::new()),
+        PanelClick::LeaveTower => ("L", "Leave tower", "come down".into()),
+        PanelClick::Tower => ("G", "Tower", crate::tower::COST.iter().map(|&(k, n)| format!("{}{}", n, &k.name()[..1])).collect::<Vec<_>>().join(" ")),
         _ => ("", "", String::new()),
     }
 }
@@ -200,7 +209,7 @@ pub fn draw_panel(w: &World) {
         let x = b.x + ax;
         let lit = matches!(
             (a, w.wall_mode),
-            (PanelClick::SnowWall, Some(crate::wall::WallMode::Build)) | (PanelClick::IceWall, Some(crate::wall::WallMode::Ice)) | (PanelClick::TakeDown, Some(crate::wall::WallMode::Dismantle))
+            (PanelClick::SnowWall, Some(crate::wall::WallMode::Build)) | (PanelClick::IceWall, Some(crate::wall::WallMode::Ice)) | (PanelClick::TakeDown, Some(crate::wall::WallMode::Dismantle)) | (PanelClick::Tower, Some(crate::wall::WallMode::Tower))
         ) || (a == PanelClick::Formation && crate::formation::selected_on(w));
         let hover = glass::hit(mouse, x, top, aw, TILE_H);
         if a == PanelClick::SwitchClass {
@@ -236,12 +245,14 @@ pub fn draw_wall_mode(w: &World) {
     let text = match (mode, fixed) {
         (WallMode::Build, false) => format!("Snow wall: drag to draw it ({} snow and {} s of work a tile; more workers build faster)", SNOW_PER_TILE, BUILD_MS / 1000),
         (WallMode::Build, true) => "Click the side the wall's front should face: snowballs from behind fly over it, from the front they hit it".to_string(),
-        (WallMode::Ice, _) => format!("Ice wall: drag over finished snow wall (1 crystal for every {} tiles, {} s of work a tile)", ICE_TILES, UPGRADE_MS / 1000),
+        (WallMode::Ice, _) => format!("Ice upgrade: drag over finished snow wall (1 ice for every {} tiles, {} s of work a tile)", ICE_TILES, UPGRADE_MS / 1000),
         (WallMode::Dismantle, _) => format!("Take down: drag over wall tiles ({} s of work a tile from behind, {} times that from the front)", DISMANTLE_MS / 1000, FRONT_FACTOR),
+        (WallMode::Tower, _) => format!("Tower: click where it goes ({}; {} s of work for one worker, more workers build faster; then send 1 to {} snowballers up it)", crate::tower::cost_text(), crate::tower::BUILD_MS / 1000, crate::tower::MAX_INSIDE),
     };
     let sub = match (mode, fixed) {
         (WallMode::Build, false) => "Shift: keep placing   Right click / Esc: stop",
         (WallMode::Build, true) => "Right click / Esc: draw it again",
+        (WallMode::Tower, _) => "Right click / Esc: stop",
         _ => "Click: one tile   Shift: keep going   Right click / Esc: stop",
     };
     let vw = w.view.w as f64;
@@ -335,6 +346,8 @@ impl Minimap {
                     ResKind::Fish => [60.0, 100.0, 210.0],
                     ResKind::Crystal => [120.0, 230.0, 250.0],
                     ResKind::Snow => [255.0, 255.0, 255.0],
+                    ResKind::Ice => [150.0, 170.0, 255.0],
+                    ResKind::IceMound => [185.0, 195.0, 255.0],
                 };
             }
             let i = ((t.y as usize) * mw + t.x as usize) * 4;

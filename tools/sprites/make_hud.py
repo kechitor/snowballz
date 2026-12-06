@@ -6,7 +6,7 @@ can colour them (data/hud/):
   buttons and bars;
 * edge.png: its 1 pixel outline;
 * shadow.png: the soft shadow under a panel (16 wider all round);
-* icons.png: fish, crystal, penguin, warning and snow icons, 24 across each.
+* icons.png: fish, crystal, penguin, warning, snow and ice icons, 24 across each.
 
     python3 tools/sprites/make_hud.py
 
@@ -53,7 +53,7 @@ def shadow():
 
 
 def icons():
-    c = Canvas(120, 24)
+    c = Canvas(144, 24)
     line = lambda d, w=1.0: inside(d - w, 0.6)
     # fish: an outlined body, a tail and an eye
     x0 = 0
@@ -101,6 +101,21 @@ def icons():
         for t in (-0.7, 0.7):
             d = np.minimum(d, segment(c, mx, my, mx + 3.2 * math.cos(a + t), my + 3.2 * math.sin(a + t)))
     c.paint(line(d, 0.85), WHITE)
+    # ice: a block seen from above a corner (a hexagon, its three faces)
+    x0 = 120
+    cx = x0 + 12
+    top, mid, low = (cx, 3), (cx, 11.5), (cx, 21)
+    l1, l2, r1, r2 = (cx - 8.5, 7.25), (cx - 8.5, 16.75), (cx + 8.5, 7.25), (cx + 8.5, 16.75)
+    pts = [top, r1, r2, low, l2, l1]
+    d = np.full_like(c.a, 99.0)
+    for i in range(6):
+        (ax, ay), (bx, by) = pts[i], pts[(i + 1) % 6]
+        d = np.minimum(d, segment(c, ax, ay, bx, by))
+    for p in (l1, r1, low):
+        d = np.minimum(d, segment(c, mid[0], mid[1], p[0], p[1]))
+    c.paint(line(d, 0.85), WHITE)
+    # a glint on the top face
+    c.paint(line(segment(c, cx - 3, 7.2, cx + 0.5, 5.4), 0.6), WHITE)
     return c
 
 

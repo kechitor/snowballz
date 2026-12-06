@@ -60,7 +60,7 @@ impl Snowball {
             (tx - t0.0).abs().max((ty - t0.1).abs()),
             (w.elevation(px, py) - w.elevation(t0.0, t0.1)).round() as i32,
         );
-        let sharp = crate::plugins::power_of(w, ui) == Some(crate::plugins::PowerKind::Range);
+        let sharp = crate::plugins::has_range(w, ui);
         // up close nobody misses; from higher ground "up close" reaches
         // further, and further away the aim is often spot on too
         let here = w.elevation(px, py);
@@ -97,11 +97,17 @@ impl Snowball {
         }
         let end_tile = w.tile_index(ex, ey).unwrap();
         let spot = (w.rng.randint(0, 20) as f64, w.rng.randint(0, 20) as f64);
-        let end_x = (ex * 32) as f64 + spot.0;
-        let end_y = (ey * 32) as f64 + spot.1 - w.tiles[end_tile].elevation * ELEV_MULT;
+        let mut end_x = (ex * 32) as f64 + spot.0;
+        let mut end_y = (ey * 32) as f64 + spot.1 - w.tiles[end_tile].elevation * ELEV_MULT;
+        // (at a penguin up on a tower: up there)
+        if (ex, ey) == (w.units[target].x, w.units[target].y) {
+            if let Some((x, y)) = crate::tower::sprite_pos(w, target) {
+                end_x = x + spot.0;
+                end_y = y + spot.1;
+            }
+        }
         let start_tile = w.tile_index(px, py).unwrap();
-        let sx = (px * 32) as f64;
-        let sy = (py * 32) as f64 - w.tiles[start_tile].elevation * ELEV_MULT;
+        let (sx, sy) = crate::tower::sprite_pos(w, ui).unwrap_or(((px * 32) as f64, (py * 32) as f64 - w.tiles[start_tile].elevation * ELEV_MULT));
         let mut s = Snowball::new(w, sx, sy, end_x, end_y, end_tile, Some(start_tile), Some(ui));
         s.target = Some(target);
         if sharp {
@@ -119,8 +125,7 @@ impl Snowball {
         let end_x = (ex * 32) as f64 + spot.0;
         let end_y = (ey * 32) as f64 + spot.1 - w.tiles[end_tile].elevation * ELEV_MULT;
         let start_tile = w.tile_index(px, py).unwrap();
-        let sx = (px * 32) as f64;
-        let sy = (py * 32) as f64 - w.tiles[start_tile].elevation * ELEV_MULT;
+        let (sx, sy) = crate::tower::sprite_pos(w, ui).unwrap_or(((px * 32) as f64, (py * 32) as f64 - w.tiles[start_tile].elevation * ELEV_MULT));
         Snowball::new(w, sx, sy, end_x, end_y, end_tile, Some(start_tile), Some(ui))
     }
 
@@ -278,7 +283,13 @@ pub fn move_snowball(w: &mut World, i: usize) -> bool {
     } else {
         let (tx, ty) = (w.tiles[end_tile].x, w.tiles[end_tile].y);
         let mut mine_hit = false;
-        for u in w.units_around(tx, ty) {
+        // (on a tower: only who it was thrown at)
+        let deck = crate::tower::deck_landing(w, end_tile, target);
+        let around: Vec<usize> = match deck {
+            Some(t) => t.into_iter().collect(),
+            None => w.units_around(tx, ty).into_iter().filter(|&u| w.units[u].tower.is_none() || target == Some(u)).collect(),
+        };
+        for u in around {
             if w.units[u].warmth > 0 && w.units[u].state != State::InBuilding {
                 let v = unit::detect_hit(w, u, end_tile, start_tile, penguin);
                 if Some(u) == target {

@@ -113,8 +113,8 @@ Press `P` in a match for the alliances panel: every other player, with an
 * Computer players make and answer offers too, and hold grudges.
 
 ### Snow walls
-Workers build walls out of snow bricks, take them down again, and can turn
-them into ice. Walls belong to nobody: what matters is which way they face.
+Workers build walls out of snow bricks, take them down again, and can give them
+an ice upgrade. Walls belong to nobody: what matters is which way they face.
 
 * **Front and back:** every wall has a front (marked with small orange
   arrows on the ground) and a back. Snowballs thrown from **behind** a wall
@@ -138,9 +138,10 @@ them into ice. Walls belong to nobody: what matters is which way they face.
   mining crystal, and each trip brings home 5 snow. Maps without mounds get
   one halfway between each two neighbouring igloos (with an odd number of
   igloos, the one left over shares another with its nearest neighbour).
-* **Ice wall (`U`):** drag a box over finished snow wall: 1 crystal for every
-  8 tiles, 2 seconds of work a tile. Crystal counts towards a crystal map's
-  goal, so ice walls are a trade-off there.
+* **Ice upgrade (`U`):** drag a box over finished snow wall: 1 ice for every
+  8 tiles, 2 seconds of work a tile. Ice is gathered at **blocks of ice**
+  (they run out and come back at midnight, like crystal) and **ice mounds**
+  (3 x 3 tiles, never run out, but slower to dig than crystal).
 * **Take down (`T`):** drag a box over wall tiles and the workers take them
   apart: 3 seconds a tile from behind, 4 times as long from the front.
   Planned tiles go at once. This is also how penguins walled in get out.
@@ -173,7 +174,7 @@ Controls
 | `P` | the alliances panel; `Y` / `N` accept / reject an alliance offer |
 | `J` | look where the last alert happened; or click the alert |
 | `B` (workers selected) | snow wall: drag its line, let go, then click the side its front faces; `Shift` keeps placing, right click / `Escape` redraws or stops |
-| `U` (workers selected) | ice wall: drag a box over snow wall (1 crystal for every 8 tiles) |
+| `U` (workers selected) | ice upgrade: drag a box over snow wall (1 ice for every 8 tiles) |
 | `T` (workers selected) | take wall tiles down: drag a box over them |
 | right click a wall | workers: build / patch up / finish it; snowballers: knock it down (from its front) |
 | `X` | change the class of the selected penguins (worker ⇄ snowballer): they go into their igloo and 10 seconds later come out as the other class; 1 fish each |

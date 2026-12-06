@@ -156,9 +156,15 @@ fn set_job(w: &mut World, pos: (f64, f64), run_mode: bool) {
             tile = (w.walls[wi].x, w.walls[wi].y);
         }
     }
+    // clicked on a tower's picture (not on a penguin up on it): the tower
+    if wall::at(w, tile.0, tile.1).is_none() && crate::tower::at(w, tile.0, tile.1).is_none() {
+        if let Some(t) = crate::tower::pick(w, (w.view.x + x, w.view.y + y)) {
+            tile = (w.towers[t].x, w.towers[t].y);
+        }
+    }
     // clicked on an enemy penguin's or a resource's picture (they stand up
     // from the tile below): that tile is meant
-    if wall::at(w, tile.0, tile.1).is_none() {
+    if wall::at(w, tile.0, tile.1).is_none() && crate::tower::at(w, tile.0, tile.1).is_none() {
         if let Some(t) = target_under(w, (w.view.x + x, w.view.y + y), tile) {
             tile = t;
         }
@@ -303,7 +309,7 @@ fn selected_workers(w: &World) -> Vec<usize> {
 /// take down (with workers selected).
 pub fn wall_mode(w: &mut World, mode: WallMode) {
     if selected_workers(w).is_empty() {
-        w.notice("Select some workers first: they build and take down the walls");
+        w.notice("Select some workers first: they build walls and towers, and take walls down");
         return;
     }
     w.wall_mode = if w.wall_mode == Some(mode) { None } else { Some(mode) };
@@ -331,6 +337,14 @@ fn plural(n: usize, one: &str) -> String {
 /// put it down with its front towards the mouse.  Right: drop the drag,
 /// or stop planning.
 fn wall_press(w: &mut World, button: u8, tile: (i32, i32)) {
+    if w.wall_mode == Some(WallMode::Tower) {
+        match button {
+            1 => place_tower(w),
+            3 => leave_wall_mode(w),
+            _ => {}
+        }
+        return;
+    }
     match button {
         1 => match w.wall_drag {
             Some(d) if d.fixed => place_wall(w),
@@ -354,6 +368,31 @@ fn wall_release(w: &mut World, tile: (i32, i32)) {
             box_job(w, mode, d);
         }
         None => w.wall_drag = None,
+    }
+}
+
+/// L: the selected penguins on towers come down (and stay by them).
+fn leave_tower(w: &mut World) {
+    let sel: Vec<usize> = w.selected.iter().copied().collect();
+    let n = crate::tower::request_come_down(w, &sel);
+    if n == 0 {
+        w.notice("None of them is on a tower");
+    } else {
+        w.notice(&format!("{} coming down from the tower", plural(n, "snowballer")));
+    }
+}
+
+/// Put a tower down where the mouse is (G).
+fn place_tower(w: &mut World) {
+    let workers = selected_workers(w);
+    let (x, y) = scaled_mouse(w);
+    let (ox, oy) = crate::tower::origin_at((w.view.x + x, w.view.y + y));
+    match crate::tower::request_place(w, ox, oy, &workers) {
+        Ok(()) => {
+            w.notice(&format!("Tower placed: {} paid ({} building it)", crate::tower::cost_text(), plural(workers.len(), "worker")));
+            done_planning(w);
+        }
+        Err(e) => w.notice(&e),
     }
 }
 
@@ -383,7 +422,7 @@ fn place_wall(w: &mut World) {
     done_planning(w);
 }
 
-/// Turn the wall tiles in a box into ice (U), or take them down (T).
+/// Ice upgrade for the wall tiles in a box (U), or take them down (T).
 fn box_job(w: &mut World, mode: WallMode, d: wall::Drag) {
     let workers = selected_workers(w);
     let picked = wall::in_box(w, d.start, d.end);
@@ -391,18 +430,18 @@ fn box_job(w: &mut World, mode: WallMode, d: wall::Drag) {
         WallMode::Ice => {
             let tiles = wall::upgradable(w, &picked);
             if tiles.is_empty() {
-                w.notice("Drag over finished snow wall to turn it into ice");
+                w.notice("Drag over finished snow wall for an ice upgrade");
                 return;
             }
-            let have = w.me.map(|p| wall::crystal_of(w, p)).unwrap_or(0).max(0) as usize;
+            let have = w.me.map(|p| wall::ice_of(w, p)).unwrap_or(0).max(0) as usize;
             if have == 0 {
-                w.notice(&format!("Not enough crystal: ice costs 1 crystal for every {} tiles", wall::ICE_TILES));
+                w.notice(&format!("Not enough ice: an ice upgrade costs 1 ice for every {} tiles", wall::ICE_TILES));
                 return;
             }
             let n = tiles.len().min(have * wall::ICE_TILES);
             wall::request_ice(w, &tiles, &workers);
-            let short = if n < tiles.len() { format!(" (crystal for {} of {})", n, tiles.len()) } else { String::new() };
-            w.notice(&format!("Turning {} into ice{}: {} crystal", plural(n, "tile"), short, wall::ice_cost(n)));
+            let short = if n < tiles.len() { format!(" (ice for {} of {})", n, tiles.len()) } else { String::new() };
+            w.notice(&format!("Ice upgrade on {}{}: {} ice", plural(n, "tile"), short, wall::ice_cost(n)));
         }
         WallMode::Dismantle => {
             let tiles = wall::removable(w, &picked);
@@ -413,7 +452,7 @@ fn box_job(w: &mut World, mode: WallMode, d: wall::Drag) {
             wall::request_dismantle(w, &tiles, &workers);
             w.notice(&format!("Taking down {} (faster from behind the wall)", plural(tiles.len(), "wall tile")));
         }
-        WallMode::Build => {}
+        WallMode::Build | WallMode::Tower => {}
     }
     done_planning(w);
 }
@@ -644,6 +683,8 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                     sdl::K_B => wall_mode(w, WallMode::Build),
                     sdl::K_U => wall_mode(w, WallMode::Ice),
                     sdl::K_T => wall_mode(w, WallMode::Dismantle),
+                    sdl::K_G => wall_mode(w, WallMode::Tower),
+                    sdl::K_L if !w.selected.is_empty() => leave_tower(w),
                     sdl::K_P => w.diplomacy_open = !w.diplomacy_open,
                     sdl::K_Y | sdl::K_N if hud_offer(w).is_some() => {
                         let from = hud_offer(w).unwrap();
@@ -732,6 +773,8 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                         PanelClick::SnowWall => wall_mode(w, WallMode::Build),
                         PanelClick::IceWall => wall_mode(w, WallMode::Ice),
                         PanelClick::TakeDown => wall_mode(w, WallMode::Dismantle),
+                        PanelClick::Tower => wall_mode(w, WallMode::Tower),
+                        PanelClick::LeaveTower => leave_tower(w),
                         PanelClick::SwitchClass => switch_class(w),
                         PanelClick::Formation => crate::formation::toggle(w),
                         PanelClick::Nothing => {}

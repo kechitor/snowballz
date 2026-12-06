@@ -172,9 +172,15 @@ pub fn powerups_on_ground(w: &World) -> Vec<(i32, i32)> {
     w.plugins.powerup.as_ref().map(|pp| pp.unheld.keys().copied().collect()).unwrap_or_default()
 }
 
+/// The range power-up's reach and aim: carrying it, or up on a tower
+/// (which shows no power-up over the penguin).
+pub fn has_range(w: &World, ui: usize) -> bool {
+    power_of(w, ui) == Some(PowerKind::Range) || w.units[ui].tower.is_some()
+}
+
 /// How far this penguin throws, in tiles (the same in every direction).
 pub fn throw_range(w: &World, ui: usize) -> f64 {
-    if power_of(w, ui) == Some(PowerKind::Range) {
+    if has_range(w, ui) {
         THROW_RANGE_POWER
     } else {
         THROW_RANGE
@@ -363,7 +369,7 @@ pub fn request_switch(w: &mut World, ids: &[usize]) {
 
 /// Host: a control message from the player `from`.
 pub fn host_control(w: &mut World, msg: &str, from: Option<Pid>) {
-    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) || crate::formation::host_message(w, msg, from) {
+    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) || crate::tower::host_message(w, msg, from) || crate::formation::host_message(w, msg, from) {
         return;
     }
     if let Some(rest) = msg.strip_prefix(SWITCH_PREFIX) {
@@ -376,7 +382,7 @@ pub fn host_control(w: &mut World, msg: &str, from: Option<Pid>) {
 
 /// A player's game heard a control message from the host.
 pub fn client_control(w: &mut World, msg: &str) {
-    if crate::alliance::client_message(w, msg) || crate::wall::client_message(w, msg) || crate::stats::client_message(w, msg) || crate::ai::client_message(w, msg) {
+    if crate::alliance::client_message(w, msg) || crate::wall::client_message(w, msg) || crate::tower::client_message(w, msg) || crate::stats::client_message(w, msg) || crate::ai::client_message(w, msg) {
         return;
     }
     if let Some(rest) = msg.strip_prefix(KIND_PREFIX) {
@@ -450,7 +456,7 @@ fn drop_new(w: &mut World, pp: &mut PowerupPlugin) {
 /// Can a power-up lie here?
 fn spot_ok(w: &World, pp: &PowerupPlugin, pos: (i32, i32)) -> bool {
     match w.tile(pos.0, pos.1) {
-        Some(t) => t.resource.is_none() && t.building.is_none() && !pp.unheld.contains_key(&pos),
+        Some(t) => t.resource.is_none() && t.building.is_none() && t.tower.is_none() && !pp.unheld.contains_key(&pos),
         None => false,
     }
 }

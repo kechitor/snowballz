@@ -1,7 +1,8 @@
 //! Snow walls.  Workers stack snow bricks into walls (a tile costs
 //! `SNOW_PER_TILE` snow from the igloos, gathered at snow mounds, paid
 //! when planned and given back if a tile is called off before it stands),
-//! can turn them into ice for crystal, and can take them down again, one
+//! can upgrade them to ice for ice (gathered at ice blocks and mounds), and
+//! can take them down again, one
 //! tile at a time.
 //!
 //! - Walls belong to no side.  Each tile has a **front** and a **back**
@@ -14,7 +15,7 @@
 //!   take tiles down by hand (`DISMANTLE_MS` from behind, `FRONT_FACTOR`
 //!   times that from the front), which also frees penguins walled in.
 //! - Building a tile takes `BUILD_MS` of work, ice `UPGRADE_MS` (and a
-//!   crystal per `ICE_TILES` tiles); more workers share the work.
+//!   ice per `ICE_TILES` tiles); more workers share the work.
 //!
 //! Walls are planned by dragging a line and clicking the side the front
 //! should face.  The host decides everything; the players' games hear
@@ -29,7 +30,7 @@ pub const BUILD_MS: u32 = 2_000;
 pub const SNOW_PER_TILE: i32 = 1;
 /// Work turning a tile into ice takes ...
 pub const UPGRADE_MS: u32 = 2_000;
-/// ... and the crystal it costs: one for every this many tiles.
+/// ... and the ice it costs: one for every this many tiles.
 pub const ICE_TILES: usize = 8;
 /// Work taking a tile down takes (from behind it) ...
 pub const DISMANTLE_MS: u32 = 3_000;
@@ -132,12 +133,14 @@ impl Wall {
     }
 }
 
-/// Planning walls (a mode the player is in after pressing B, U or T).
+/// Planning walls (a mode the player is in after pressing B, U or T), or
+/// placing a tower (G).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WallMode {
     Build,
     Ice,
     Dismantle,
+    Tower,
 }
 
 /// The mouse drag while planning: a wall's line (B) or a box round wall
@@ -208,7 +211,7 @@ fn step_off(w: &mut World, wi: usize, units: &[usize]) {
 /// Can a wall tile go here?
 pub fn can_place(w: &World, x: i32, y: i32) -> bool {
     let Some(t) = w.tile(x, y) else { return false };
-    if t.building.is_some() || t.resource.is_some() || at(w, x, y).is_some() {
+    if t.building.is_some() || t.resource.is_some() || at(w, x, y).is_some() || t.tower.is_some_and(|i| w.towers[i].alive) {
         return false;
     }
     // not on (or by) an igloo door
@@ -281,9 +284,9 @@ fn chebyshev(a: (i32, i32), b: (i32, i32)) -> i32 {
     (a.0 - b.0).abs().max((a.1 - b.1).abs())
 }
 
-/// All the crystal in a player's igloos.
-pub fn crystal_of(w: &World, p: Pid) -> i32 {
-    (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(p)).map(|b| w.num_storage(b, ResKind::Crystal)).sum()
+/// All the ice in a player's igloos (what ice upgrades cost).
+pub fn ice_of(w: &World, p: Pid) -> i32 {
+    (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(p)).map(|b| w.num_storage(b, ResKind::Ice)).sum()
 }
 
 /// All the snow in a player's igloos.
@@ -297,7 +300,7 @@ pub fn snow_tiles(w: &World, p: Pid) -> usize {
 }
 
 /// Take something from a player's igloos (the fullest first).
-fn pay(w: &mut World, p: Pid, kind: ResKind, mut n: i32) {
+pub fn pay(w: &mut World, p: Pid, kind: ResKind, mut n: i32) {
     let mut igloos: Vec<usize> = (0..w.buildings.len()).filter(|&b| w.buildings[b].player == Some(p)).collect();
     igloos.sort_by_key(|&b| -w.num_storage(b, kind));
     for b in igloos {
@@ -312,7 +315,7 @@ fn pay(w: &mut World, p: Pid, kind: ResKind, mut n: i32) {
     }
 }
 
-/// The crystal turning `tiles` tiles into ice costs.
+/// The ice upgrading `tiles` tiles costs.
 pub fn ice_cost(tiles: usize) -> i32 {
     tiles.div_ceil(ICE_TILES) as i32
 }
@@ -359,7 +362,7 @@ fn workers_on(w: &World, wi: usize) -> usize {
 /// count as standing (`planned`).
 fn open(w: &World, p: (i32, i32), planned: bool) -> bool {
     let Some(t) = w.tile(p.0, p.1) else { return false };
-    if t.resource.is_some() || t.building.is_some_and(|b| w.buildings[b].y != p.1) {
+    if t.resource.is_some() || t.building.is_some_and(|b| w.buildings[b].y != p.1) || t.tower.is_some_and(|i| w.towers[i].alive) {
         return false;
     }
     match t.wall {
@@ -550,9 +553,9 @@ pub fn plan(w: &mut World, owner: Option<Pid>, a: (i32, i32), b: (i32, i32), fac
     new.len()
 }
 
-/// Turn finished snow tiles into ice (a crystal for every `ICE_TILES`, as
-/// far as the crystal goes) and send the workers to do it.  Returns (tiles
-/// started, tiles there was no crystal for).
+/// Upgrade finished snow tiles to ice (an ice for every `ICE_TILES`, as
+/// far as the ice goes) and send the workers to do it.  Returns (tiles
+/// started, tiles there was no ice for).
 pub fn upgrade(w: &mut World, owner: Option<Pid>, walls: &[usize], ids: &[usize]) -> (usize, usize) {
     let workers = own_workers(w, owner, ids);
     let Some(p) = owner else { return (0, 0) };
@@ -563,13 +566,13 @@ pub fn upgrade(w: &mut World, owner: Option<Pid>, walls: &[usize], ids: &[usize]
     // (the tiles nearest the workers first)
     let near = (w.units[workers[0]].x, w.units[workers[0]].y);
     walls.sort_by_key(|&i| chebyshev(near, (w.walls[i].x, w.walls[i].y)));
-    let affordable = (crystal_of(w, p).max(0) as usize * ICE_TILES).min(walls.len());
+    let affordable = (ice_of(w, p).max(0) as usize * ICE_TILES).min(walls.len());
     let poor = walls.len() - affordable;
     walls.truncate(affordable);
     if walls.is_empty() {
         return (0, poor);
     }
-    pay(w, p, ResKind::Crystal, ice_cost(walls.len()));
+    pay(w, p, ResKind::Ice, ice_cost(walls.len()));
     for &m in &walls {
         w.walls[m].upgrade = Some(0);
         touch(w, m, true);
@@ -1180,12 +1183,12 @@ pub fn test_request(w: &mut World) {
     crate::ctrl::look_at(w, (x * 32) as f64, (y * 32 + 160) as f64);
 }
 
-/// (test hook) Crystal for me, finished walls all round the other igloos
+/// (test hook) Ice for me, finished walls all round the other igloos
 /// (facing out), and my snowballers sent at the nearest of them.
 pub fn test_setup(w: &mut World) {
     let me = w.me;
     if let Some(b) = (0..w.buildings.len()).find(|&b| w.buildings[b].player == me) {
-        w.add_storage(b, ResKind::Crystal, 5);
+        w.add_storage(b, ResKind::Ice, 5);
         w.add_storage(b, ResKind::Snow, 40);
     }
     let mine = me.and_then(|p| w.buildings.iter().find(|b| b.player == Some(p)).map(|b| (b.x, b.y))).unwrap_or((0, 0));
@@ -1466,6 +1469,8 @@ fn draw_plan(w: &mut World) {
                 push_tile(w, x, y, face, row, col, &|p| l.contains(&p), 0.0);
             }
         }
+        // (drawn by `tower::draw_labels`)
+        WallMode::Tower => {}
     }
 }
 
@@ -1568,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn ice_costs_a_crystal_per_eight_tiles() {
+    fn ice_upgrade_costs_an_ice_per_eight_tiles() {
         assert_eq!(ice_cost(0), 0);
         assert_eq!(ice_cost(1), 1);
         assert_eq!(ice_cost(8), 1);

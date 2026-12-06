@@ -25,6 +25,10 @@ pub const IGLOO_RANGE: i32 = 10;
 pub const TAKEOVER_TIME: u32 = 30000;
 /// A snow mound's top left tile in a map's resources picture.
 pub const SNOW_COLOR: [u8; 4] = [255, 255, 255, 255];
+/// A block of ice (1 x 1, runs out) in a map's resources picture.
+pub const ICE_COLOR: [u8; 4] = [128, 192, 255, 255];
+/// An ice mound's top left tile in a map's resources picture.
+pub const ICE_MOUND_COLOR: [u8; 4] = [64, 128, 255, 255];
 pub const SMOKE_START: (f64, f64) = (101.0, 30.0);
 
 /// The takeover's progress (ms, 0..=TAKEOVER_TIME) at time `now`: it goes
@@ -87,6 +91,8 @@ pub struct Tile {
     pub elevation: f64,
     /// a snow wall section on it (`World::walls`)
     pub wall: Option<usize>,
+    /// a tower on it (`World::towers`)
+    pub tower: Option<usize>,
 }
 
 pub struct Region {
@@ -103,6 +109,11 @@ pub enum ResKind {
     Crystal,
     /// a snow mound (`SNOW_SIZE` x `SNOW_SIZE` tiles, never runs out)
     Snow,
+    /// a block of ice (1 x 1, runs out and comes back at midnight)
+    Ice,
+    /// an ice mound (`SNOW_SIZE` x `SNOW_SIZE` tiles, never runs out); what
+    /// it gives is ice
+    IceMound,
 }
 
 /// A snow mound's size in tiles (each side).
@@ -113,6 +124,11 @@ pub const SNOW_LOAD: i32 = 5;
 pub const SNOW_GATHER_DIV: u32 = 2;
 /// A snow mound's quantity (it never goes down).
 const SNOW_QUANTITY: i32 = 999;
+/// Gathering takes the gathering time times this, in percent: a block of
+/// ice a little slower than snow (50) but quicker than crystal (100); an
+/// ice mound slower than crystal.
+pub const ICE_GATHER_PCT: u32 = 60;
+pub const ICE_MOUND_GATHER_PCT: u32 = 125;
 
 impl ResKind {
     pub fn name(&self) -> &'static str {
@@ -122,6 +138,8 @@ impl ResKind {
             ResKind::Fish => "fish",
             ResKind::Crystal => "crystal",
             ResKind::Snow => "snow",
+            ResKind::Ice => "ice",
+            ResKind::IceMound => "icemound",
         }
     }
     pub fn from_name(s: &str) -> Option<ResKind> {
@@ -131,30 +149,42 @@ impl ResKind {
             "fish" => Some(ResKind::Fish),
             "crystal" => Some(ResKind::Crystal),
             "snow" => Some(ResKind::Snow),
+            "ice" => Some(ResKind::Ice),
+            "icemound" => Some(ResKind::IceMound),
             _ => None,
         }
     }
     pub fn gatherable(&self) -> bool {
-        matches!(self, ResKind::Fish | ResKind::Crystal | ResKind::Snow)
+        matches!(self, ResKind::Fish | ResKind::Crystal | ResKind::Snow | ResKind::Ice | ResKind::IceMound)
     }
-    /// Its place in an igloo's storage (fish, crystal, snow).
+    /// Never runs out (and is not refilled at midnight): the mounds.
+    pub fn endless(&self) -> bool {
+        matches!(self, ResKind::Snow | ResKind::IceMound)
+    }
+    /// What a worker carries home from it.
+    pub fn carried(&self) -> ResKind {
+        if *self == ResKind::IceMound { ResKind::Ice } else { *self }
+    }
+    /// Its place in an igloo's storage (fish, crystal, snow, ice).
     pub fn storage_index(&self) -> usize {
         match self {
             ResKind::Crystal => 1,
             ResKind::Snow => 2,
+            ResKind::Ice | ResKind::IceMound => 3,
             _ => 0,
         }
     }
     /// How many tiles each side it covers.
     pub fn size(&self) -> i32 {
-        if *self == ResKind::Snow { SNOW_SIZE } else { 1 }
+        if matches!(self, ResKind::Snow | ResKind::IceMound) { SNOW_SIZE } else { 1 }
     }
-    /// index in the network's holding list [None, fish, crystal, snow]
+    /// index in the network's holding list [None, fish, crystal, snow, ice]
     pub fn holding_id(h: Option<ResKind>) -> u8 {
         match h {
             Some(ResKind::Fish) => 1,
             Some(ResKind::Crystal) => 2,
             Some(ResKind::Snow) => 3,
+            Some(ResKind::Ice | ResKind::IceMound) => 4,
             _ => 0,
         }
     }
@@ -163,6 +193,7 @@ impl ResKind {
             1 => Some(ResKind::Fish),
             2 => Some(ResKind::Crystal),
             3 => Some(ResKind::Snow),
+            4 => Some(ResKind::Ice),
             _ => None,
         }
     }
@@ -236,7 +267,7 @@ pub struct Building {
     pub region: usize,
     pub construction: i32,
     /// fish, crystal, snow
-    pub storage: [i32; 3],
+    pub storage: [i32; 4],
     pub units: BTreeSet<usize>,
     pub units_in_building: BTreeSet<usize>,
     pub player: Option<Pid>,
@@ -344,6 +375,15 @@ impl Emblem {
     }
 }
 
+/// What a penguin was doing when it went to warm up.
+#[derive(Clone, Copy, Debug)]
+pub struct ColdJob {
+    pub target_pos: Option<(i32, i32)>,
+    pub target_resource: Option<usize>,
+    pub stray_range: i32,
+    pub igloo: usize,
+}
+
 pub struct Unit {
     #[allow(dead_code)]
     pub id: usize,
@@ -409,6 +449,17 @@ pub struct Unit {
     pub wall_spot_version: u32,
     /// (snowballers) the wall tile it was sent to knock down
     pub wall_target: Option<usize>,
+    /// (snowballers) the tower it is up on, and the one it is going up
+    pub tower: Option<usize>,
+    pub go_tower: Option<usize>,
+    /// (workers) the tower it builds
+    pub build_tower: Option<usize>,
+    /// (on a tower) when it went up, on its way down (and, host, when it is
+    /// down), and where it is on the deck (drawing)
+    pub tower_since: u32,
+    pub tower_leaving: bool,
+    pub tower_leave_at: Option<u32>,
+    pub deck: crate::tower::Deck,
     /// The way round walls (see `path`): the tiles still to go, where to,
     /// and the walls it was found for (`World::wall_version`); `blocked`:
     /// the walls close the way there off (it ends short of it).
@@ -424,6 +475,10 @@ pub struct Unit {
     pub gather_vel: (f64, f64),
     pub drawn_feet: Option<(f64, f64)>,
     pub drawn_gathering: bool,
+    /// (host) gone to warm up: the job it left (where it was sent, the
+    /// resource it worked, how far it may stray there) and the igloo it
+    /// went to; taken up again once it is warm (`unit::resume_job`)
+    pub cold_job: Option<ColdJob>,
     /// (snowballers) keeps its place in its group's formation when ordered
     /// about (see `formation`)
     pub formation: bool,
@@ -651,6 +706,9 @@ pub struct Textures {
     pub crystal_empty: Tex,
     /// the two snow mounds
     pub snow: [Tex; 2],
+    pub ice: Tex,
+    pub ice_empty: Tex,
+    pub ice_mound: Tex,
     pub snowball: [Tex; 2],
     pub snowparticle: Tex,
     pub smoke: Tex,
@@ -659,6 +717,13 @@ pub struct Textures {
     pub frozen_flag: Tex,
     pub jeopardy_marker: Tex,
     pub igloo: Tex,
+    /// the tower, finished and going up
+    pub tower: Tex,
+    pub tower_build: Tex,
+    /// its roof alone: drawn over the penguins on its deck
+    pub tower_roof: Tex,
+    /// its pillars, each alone (drawn in front of penguins behind them)
+    pub tower_pillars: Vec<Tex>,
 }
 
 impl Textures {
@@ -688,6 +753,10 @@ impl Textures {
             ("workerunloadsnow", "workerunloadsnow"),
             ("walksnow", "walksnow"),
             ("workerwalksnow", "workerwalksnow"),
+            ("unloadice", "unloadice"),
+            ("workerunloadice", "workerunloadice"),
+            ("walkice", "walkice"),
+            ("workerwalkice", "workerwalkice"),
         ] {
             penguins.insert(k, Penguins::load(&format!("data/{}.png", f)));
         }
@@ -707,6 +776,9 @@ impl Textures {
             crystal: gfx::texture_sized("data/crystal.png", 32),
             crystal_empty: gfx::texture_sized("data/crystalempty.png", 32),
             snow: [gfx::texture_sized("data/snowmound.png", 96), gfx::texture_sized("data/snowmound2.png", 96)],
+            ice: gfx::texture_sized("data/iceblock.png", 32),
+            ice_empty: gfx::texture_sized("data/iceblockempty.png", 32),
+            ice_mound: gfx::texture_sized("data/icemound.png", 96),
             snowball: [ss.sub(0, 0, 8, 8), ss.sub(8, 0, 8, 8)],
             snowparticle: gfx::texture_sized("data/snowparticle.png", 4),
             smoke: gfx::texture_sized("data/smoke.png", 8),
@@ -715,6 +787,13 @@ impl Textures {
             frozen_flag: gfx::texture_sized("data/frozen_flag.png", 32),
             jeopardy_marker: gfx::texture_sized("data/jeopardy_marker.png", 32),
             igloo: gfx::texture_sized("data/igloo.png", 128),
+            tower: gfx::texture_sized("data/tower.png", 128),
+            tower_build: gfx::texture_sized("data/towerbuild.png", 128),
+            tower_roof: gfx::texture_sized("data/towerroof.png", 128),
+            tower_pillars: {
+                let sheet = gfx::texture_sized("data/towerpillars.png", 128 * 7);
+                (0..7).map(|i| sheet.sub(i * 128, 0, 128, 256)).collect()
+            },
         }
     }
 }
@@ -819,6 +898,9 @@ pub struct World {
     /// Snow wall tiles, and planning them: the mode (B / U / T) and the
     /// mouse drag (a wall's line, or a box round tiles).
     pub walls: Vec<crate::wall::Wall>,
+    /// the towers (`tower`), and when the host last moved their building on
+    pub towers: Vec<crate::tower::Tower>,
+    pub tower_tick_at: u32,
     /// Goes up whenever a wall tile goes up or comes down (paths round the
     /// walls are found again).
     pub wall_version: u32,
@@ -948,6 +1030,8 @@ impl World {
             powerup_dropped_at: None,
             holding_mouse: false,
             walls: Vec::new(),
+            towers: Vec::new(),
+            tower_tick_at: 0,
             wall_version: 0,
             stats: BTreeMap::new(),
             watch: Default::default(),
@@ -983,7 +1067,7 @@ impl World {
                 }
                 let idx = (y * size.0 + x) as usize;
                 w.regions[ri].tiles.push(idx);
-                tiles[idx] = Some(Tile { x, y, kind, building: None, building_root: false, resource: None, region: ri, elevation, wall: None });
+                tiles[idx] = Some(Tile { x, y, kind, building: None, building_root: false, resource: None, region: ri, elevation, wall: None, tower: None });
             }
         }
         w.tiles = tiles.into_iter().map(|t| t.unwrap()).collect();
@@ -1043,9 +1127,14 @@ impl World {
                     Some((ResKind::Fish, 7, w.tex.fish, Some(w.tex.fish_empty)))
                 } else if c == [255, 0, 255, 255] {
                     Some((ResKind::Crystal, 7, w.tex.crystal, Some(w.tex.crystal_empty)))
+                } else if c == ICE_COLOR {
+                    Some((ResKind::Ice, 7, w.tex.ice, Some(w.tex.ice_empty)))
                 } else if c == SNOW_COLOR {
                     // (the top left tile of a mound)
                     w.add_snow(x, y);
+                    None
+                } else if c == ICE_MOUND_COLOR {
+                    w.add_mound(x, y, ResKind::IceMound);
                     None
                 } else {
                     None
@@ -1079,11 +1168,17 @@ impl World {
 
     /// Can a snow mound have its top left tile here?
     pub fn snow_fits(&self, x: i32, y: i32) -> bool {
+        self.mound_fits(x, y, ResKind::Snow)
+    }
+
+    /// Can a mound (snow: on snow; ice: on snow or ice) have its top left
+    /// tile here?
+    pub fn mound_fits(&self, x: i32, y: i32, kind: ResKind) -> bool {
         for yy in 0..SNOW_SIZE {
             for xx in 0..SNOW_SIZE {
                 let Some(ti) = self.tile_index(x + xx, y + yy) else { return false };
                 let t = &self.tiles[ti];
-                if t.kind != TileKind::Snow || t.building.is_some() || t.resource.is_some() {
+                if (kind == ResKind::Snow && t.kind != TileKind::Snow) || t.building.is_some() || t.resource.is_some() {
                     return false;
                 }
             }
@@ -1093,19 +1188,24 @@ impl World {
 
     /// Put a snow mound with its top left tile at (x, y) (if it fits).
     pub fn add_snow(&mut self, x: i32, y: i32) {
-        if !self.snow_fits(x, y) {
+        self.add_mound(x, y, ResKind::Snow)
+    }
+
+    /// Put a mound (snow or ice) with its top left tile at (x, y) (if it fits).
+    pub fn add_mound(&mut self, x: i32, y: i32, kind: ResKind) {
+        if !self.mound_fits(x, y, kind) {
             return;
         }
         let root = self.tile_index(x, y).unwrap();
-        // (the two mounds, mixed by place: the same in every player's game)
-        let image = self.tex.snow[((x * 7 + y * 3) & 1) as usize];
+        // (the two snow mounds, mixed by place: the same in every player's game)
+        let image = if kind == ResKind::IceMound { self.tex.ice_mound } else { self.tex.snow[((x * 7 + y * 3) & 1) as usize] };
         // its picture stands on the middle of its tiles, on the ground of
         // its bottom row
         let low = self.tile_index(x + SNOW_SIZE / 2, y + SNOW_SIZE - 1).map(|t| self.tiles[t].elevation).unwrap_or(0.0);
         let rx = (x * 32) as f64 + (SNOW_SIZE * 32) as f64 / 2.0 - image.w as f64 / 2.0;
         let ry = ((y + SNOW_SIZE) * 32) as f64 - image.h as f64 - low * ELEV_MULT;
         let ri = self.resources.len();
-        self.resources.push(Resource { tile: root, kind: ResKind::Snow, quantity: SNOW_QUANTITY, image, empty_image: None, x: rx, y: ry });
+        self.resources.push(Resource { tile: root, kind, quantity: SNOW_QUANTITY, image, empty_image: None, x: rx, y: ry });
         for yy in 0..SNOW_SIZE {
             for xx in 0..SNOW_SIZE {
                 let ti = self.tile_index(x + xx, y + yy).unwrap();
@@ -1244,7 +1344,7 @@ impl World {
             tile: root,
             region,
             construction: 100,
-            storage: [0, 0, 0],
+            storage: [0, 0, 0, 0],
             units: BTreeSet::new(),
             units_in_building: BTreeSet::new(),
             player: None,
@@ -1331,6 +1431,7 @@ impl World {
             gather_vel: (0.0, 0.0),
             drawn_feet: None,
             drawn_gathering: false,
+            cold_job: None,
             formation: false,
             current_frame: frame,
             anim_time: 0.0,
@@ -1373,6 +1474,13 @@ impl World {
             last_regen: 0,
             rest_until: 0,
             build_wall: None,
+            tower: None,
+            go_tower: None,
+            build_tower: None,
+            tower_since: 0,
+            tower_leaving: false,
+            tower_leave_at: None,
+            deck: Default::default(),
             wall_spot: None,
             wall_spot_version: 0,
             wall_target: None,
@@ -1455,7 +1563,7 @@ impl World {
     pub fn storage_changed(&mut self, bi: usize) {
         if self.role == Role::Server {
             let s = self.buildings[bi].storage;
-            self.send(Msg::BuildingStorage { building_id: bi as u16, fish: net::clamp_i16(s[0] as f64), crystal: net::clamp_i16(s[1] as f64), snow: net::clamp_i16(s[2] as f64) });
+            self.send(Msg::BuildingStorage { building_id: bi as u16, fish: net::clamp_i16(s[0] as f64), crystal: net::clamp_i16(s[1] as f64), snow: net::clamp_i16(s[2] as f64), ice: net::clamp_i16(s[3] as f64) });
         }
     }
 

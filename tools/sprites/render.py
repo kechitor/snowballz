@@ -12,6 +12,9 @@ MODE says what to draw:
           the outfit grey
   crystal everything in the file's crystal material (flag.blend: the
           marker of an igloo being taken)
+  aboveZ  only what is wholly higher up than Z (Blender units), the rest
+          invisible but hiding what is behind it (tower.blend's roof:
+          drawn over the penguins on its deck)
 
 FRAMES is a comma separated list; each is written to OUT/NNNN.png."""
 import bpy, sys
@@ -55,7 +58,32 @@ mask.transparency_method = 'MASK'
 mask.alpha = 0.3
 mask.specular_intensity = 0
 
+above = float(mode[5:]) if mode.startswith('above') else None
+# fully invisible, but hiding what is behind it (no shadows on it)
+hold = bpy.data.materials.new('holdout')
+hold.use_transparency = True
+hold.transparency_method = 'MASK'
+hold.alpha = 0
+hold.specular_alpha = 0
+hold.use_shadows = False
+hold.use_cast_shadows = False
+hold.use_cast_buffer_shadows = False
+hold.use_raytrace = False
+
+
+def lowest(o):
+    return min((o.matrix_world * v.co).z for v in o.data.vertices) if o.type == 'MESH' and len(o.data.vertices) else float('inf')
+
+
 for o in scene.objects:
+    if above is not None:
+        if o.type == 'MESH' and lowest(o) < above:
+            if is_ground(o):
+                o.hide_render = True
+            else:
+                o.data.materials.clear()
+                o.data.materials.append(hold)
+        continue
     outfit = is_outfit(o)
     if mode == 'base' and outfit:
         o.hide_render = True

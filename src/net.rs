@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 5555;
 /// Bumped whenever the messages change: games of another protocol are
 /// refused with a clear reason.
-pub const PROTOCOL: u16 = 5;
+pub const PROTOCOL: u16 = 7;
 pub type ConnId = u32;
 
 /// A ping this often ...
@@ -80,7 +80,7 @@ pub enum Msg {
     /// an igloo's invasion: the takeover's progress (ms) now and whether
     /// it goes up; `counts`: [team, penguins inside, ...], the owner first
     BuildingJeopardy { building_id: u16, jeopardy: u8, player_taking_over_id: u16, progress: u16, rising: bool, counts: Vec<u16> },
-    BuildingStorage { building_id: u16, fish: i16, crystal: i16, snow: i16 },
+    BuildingStorage { building_id: u16, fish: i16, crystal: i16, snow: i16, ice: i16 },
     CreateDmo { dmo_id: u16, image_name: String, position: (u16, u16), obstruction: bool, hidden: bool, minimapimage: String },
     DmoHidden { dmo_id: u16, hidden: u8 },
     ResourceQuantity { tx: i16, ty: i16, q: i16 },
@@ -274,11 +274,12 @@ impl Msg {
                 w.u8(*rising as u8);
                 w.multi(counts);
             }
-            Msg::BuildingStorage { building_id, fish, crystal, snow } => {
+            Msg::BuildingStorage { building_id, fish, crystal, snow, ice } => {
                 w.u16(*building_id);
                 w.i16(*fish);
                 w.i16(*crystal);
                 w.i16(*snow);
+                w.i16(*ice);
             }
             Msg::CreateDmo { dmo_id, image_name, position, obstruction, hidden, minimapimage } => {
                 w.u16(*dmo_id);
@@ -403,7 +404,7 @@ impl Msg {
                 rising: rd.u8()? != 0,
                 counts: rd.multi()?,
             },
-            112 => Msg::BuildingStorage { building_id: rd.u16()?, fish: rd.i16()?, crystal: rd.i16()?, snow: rd.i16()? },
+            112 => Msg::BuildingStorage { building_id: rd.u16()?, fish: rd.i16()?, crystal: rd.i16()?, snow: rd.i16()?, ice: rd.i16()? },
             114 => {
                 let dmo_id = rd.u16()?;
                 let image_name = rd.string()?;
@@ -946,7 +947,7 @@ mod tests {
         roundtrip(Msg::MatchEnd);
         roundtrip(Msg::UnitPosition { unit_id: 7, x: -3, y: 140, dir_x: -1, dir_y: 1, state_id: 9, holding_id: 2 });
         roundtrip(Msg::UnitPosition { unit_id: 7, x: 3, y: 14, dir_x: 1, dir_y: 0, state_id: 4, holding_id: 3 });
-        roundtrip(Msg::BuildingStorage { building_id: 3, fish: 2, crystal: -1, snow: 45 });
+        roundtrip(Msg::BuildingStorage { building_id: 3, fish: 2, crystal: -1, snow: 45, ice: 12 });
         roundtrip(Msg::UnitSnapshot { unit_id: 7, x: 3, y: 4, dir_x: 0, dir_y: -1, state_id: 6, holding_id: 1, warmth: 9, igloo: 2, snowballer: true, snowballs: 1 });
         roundtrip(Msg::Snowball { unit_id: 1, start_x: -20, start_y: 30, end_x: 4000, end_y: -5, end_tile_x: 3, end_tile_y: 4, snowballs_left: 1, px: 3, py: 3 });
         roundtrip(Msg::NewPlayer { player_id: 0xffff, name: "Snowballer".into(), color: [0, 0, 0], loading: true });

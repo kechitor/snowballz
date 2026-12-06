@@ -878,7 +878,7 @@ fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool) {
     }
     let free = ai.workers.iter().copied().find(|&u| {
         let un = &w.units[u];
-        un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
     });
     if let Some(u) = free {
         let un = &mut w.units[u];
@@ -891,23 +891,117 @@ fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool) {
     }
 }
 
+fn is_ice(k: Option<ResKind>) -> bool {
+    matches!(k, Some(ResKind::Ice | ResKind::IceMound))
+}
+
+/// The snow tiles of the walls a player built that could still get an ice
+/// upgrade.
+fn own_upgradable(w: &World, pid: Pid) -> Vec<usize> {
+    let mine: Vec<usize> = (0..w.walls.len()).filter(|&i| w.walls[i].builder == Some(pid)).collect();
+    crate::wall::upgradable(w, &mine)
+}
+
+/// Where ice is quickest to fetch from home: blocks (quick to cut, but they
+/// run out) or a mound (slow, never runs out), by a rough trip time (there
+/// and back, plus the cutting); None if the map has no ice left.
+fn best_ice(w: &World, pid: Pid) -> Option<ResKind> {
+    /// (about how long a worker takes to walk a tile)
+    const TILE_MS: u32 = 300;
+    let b = my_igloos(w, pid).first().copied()?;
+    let door = (w.buildings[b].x + 1, w.buildings[b].y + 1);
+    let base = w.worker_cfg.gather_time;
+    [ResKind::Ice, ResKind::IceMound]
+        .into_iter()
+        .filter_map(|k| {
+            let d = w
+                .resources
+                .iter()
+                .filter(|r| r.kind == k && r.quantity > 0)
+                .map(|r| {
+                    let t = &w.tiles[r.tile];
+                    let n = k.size() - 1;
+                    (door.0.clamp(t.x, t.x + n) - door.0).abs().max((door.1.clamp(t.y, t.y + n) - door.1).abs()) as u32
+                })
+                .min()?;
+            Some((2 * d * TILE_MS + unit::gather_time(base, k), k))
+        })
+        .min_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+
+/// Workers fetching ice while walls it built wait for an ice upgrade and
+/// it has too little ice for them (Normal: one, Hard: two); from blocks or
+/// a mound, whichever is quicker (blocks used up: the mound); back to their
+/// usual gathering once there is ice for all of them.
+fn ice_diggers(w: &mut World, ai: &Ai, level: AiLevel) {
+    let pid = ai.pid;
+    let need = crate::wall::ice_cost(own_upgradable(w, pid).len());
+    let have = crate::wall::ice_of(w, pid);
+    let diggers: Vec<usize> = ai.workers.iter().copied().filter(|&u| is_ice(w.units[u].going_for)).collect();
+    let best = best_ice(w, pid);
+    let usual = w.ai_cfg.gather.unwrap_or(ResKind::Fish);
+    // (ice enough, or none to be had: back to work; one carrying ice home
+    // finishes the trip first, it keeps what it holds)
+    let Some(kind) = best.filter(|_| have < need) else {
+        for u in diggers {
+            w.units[u].going_for = Some(usual);
+            w.units[u].target_resource = None;
+        }
+        return;
+    };
+    // (the quickest ice changed, like the blocks running out)
+    for &u in &diggers {
+        if w.units[u].going_for != Some(kind) && w.units[u].state != State::Gathering {
+            w.units[u].going_for = Some(kind);
+            w.units[u].target_resource = None;
+        }
+    }
+    let max = if level == AiLevel::Hard { 2 } else { 1 };
+    // (no more than the ice still missing needs)
+    if diggers.len() >= max.min((need - have).max(0) as usize) {
+        return;
+    }
+    let free = ai.workers.iter().copied().find(|&u| {
+        let un = &w.units[u];
+        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+    });
+    if let Some(u) = free {
+        let un = &mut w.units[u];
+        un.going_for = Some(kind);
+        un.target_resource = None;
+        if un.state == State::Gathering {
+            un.state = State::Stray;
+            un.gathering_from = None;
+        }
+        if crate::unit::throw_log() {
+            println!("AI {} sends a worker for ice ({:?}; has {}, needs {})", w.player_name(pid), kind, have, need);
+        }
+    }
+}
+
 /// A wall piece between home and the nearest enemy, its front facing them
-/// (Normal: one, Hard: up to three, and ice when there is crystal to
-/// spare).
+/// (Normal: one, Hard: up to three), and ice upgrades on them when it has
+/// the ice (fetched by `ice_diggers`).
 fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
     let now = w.now();
     let pid = ai.pid;
     let max = if level == AiLevel::Hard { 3 } else { 1 };
-    // (Hard: ice on the walls it built, when not racing for crystal)
-    if level == AiLevel::Hard && w.ai_cfg.gather != Some(ResKind::Crystal) && crate::wall::crystal_of(w, pid) >= 2 {
-        let mine: Vec<usize> = (0..w.walls.len()).filter(|&i| w.walls[i].builder == Some(pid)).collect();
-        let walls: Vec<usize> = crate::wall::upgradable(w, &mine).into_iter().take(crate::wall::ICE_TILES).collect();
-        let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none()).take(2).collect();
+    // (ice upgrades on the walls it built, as far as its ice goes)
+    let have = crate::wall::ice_of(w, pid).max(0) as usize;
+    if have > 0 {
+        let walls: Vec<usize> = own_upgradable(w, pid).into_iter().take(have * crate::wall::ICE_TILES).collect();
+        let n = if level == AiLevel::Hard { 2 } else { 1 };
+        let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none() && w.units[u].build_wall.is_none() && !is_ice(w.units[u].going_for)).take(n).collect();
         if !walls.is_empty() && !workers.is_empty() {
-            crate::wall::upgrade(w, Some(pid), &walls, &workers);
+            let (started, _) = crate::wall::upgrade(w, Some(pid), &walls, &workers);
+            if started > 0 && crate::unit::throw_log() {
+                println!("AI {} starts an ice upgrade on {} tiles", w.player_name(pid), started);
+            }
         }
     }
     snow_diggers(w, ai, level, ai.walls_planned < max);
+    ice_diggers(w, ai, level);
     if ai.walls_planned >= max || (now.wrapping_sub(ai.next_wall) as i32) < 0 || ai.mode == Mode::Attack {
         return;
     }

@@ -167,6 +167,10 @@ pub fn blocks(w: &World, ti: usize) -> bool {
 /// are out of reach from the ground; from a tower - another one, or the
 /// same deck in a fight - they can be hit (not while climbing inside).
 pub fn can_hit(w: &World, thrower: Option<usize>, target: usize) -> bool {
+    // (in class at a school: nobody can)
+    if w.units[target].in_hall.is_some() {
+        return false;
+    }
     if w.units[target].tower.is_none() {
         return true;
     }
@@ -208,7 +212,7 @@ pub fn can_place(w: &World, x: i32, y: i32) -> bool {
         for dx in 0..SIZE {
             let Some(ti) = w.tile_index(x + dx, y + dy) else { return false };
             let t = &w.tiles[ti];
-            if t.building.is_some() || t.resource.is_some() || t.wall.is_some_and(|i| w.walls[i].alive) || blocks(w, ti) {
+            if t.building.is_some() || t.resource.is_some() || t.wall.is_some_and(|i| w.walls[i].alive) || blocks(w, ti) || crate::hall::at(w, x + dx, y + dy).is_some() {
                 return false;
             }
             if w.dmos.iter().any(|o| o.obstruction && o.position == (x + dx, y + dy)) {
@@ -222,7 +226,7 @@ pub fn can_place(w: &World, x: i32, y: i32) -> bool {
         return false;
     }
     let probe = Tower::new(x, y, None);
-    !probe.ring().iter().any(|&(rx, ry)| w.tile(rx, ry).is_some_and(|t| t.building.is_some() || t.tower.is_some_and(|i| w.towers[i].alive)))
+    !probe.ring().iter().any(|&(rx, ry)| w.tile(rx, ry).is_some_and(|t| t.building.is_some() || t.tower.is_some_and(|i| w.towers[i].alive)) || crate::hall::at(w, rx, ry).is_some())
 }
 
 /// The top left tile of a tower placed with the mouse at map pixel `m`
@@ -568,7 +572,7 @@ fn open(w: &World, p: (i32, i32)) -> bool {
 }
 
 /// (host) Move a penguin right away and tell the players.
-fn set_position(w: &mut World, ui: usize, p: (i32, i32)) {
+pub(crate) fn set_position(w: &mut World, ui: usize, p: (i32, i32)) {
     w.units[ui].x = p.0;
     w.units[ui].y = p.1;
     w.units[ui].moving = false;

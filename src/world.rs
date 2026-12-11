@@ -93,6 +93,8 @@ pub struct Tile {
     pub wall: Option<usize>,
     /// a tower on it (`World::towers`)
     pub tower: Option<usize>,
+    /// a school or training camp on it (`World::halls`)
+    pub hall: Option<usize>,
 }
 
 pub struct Region {
@@ -454,6 +456,18 @@ pub struct Unit {
     pub go_tower: Option<usize>,
     /// (workers) the tower it builds
     pub build_tower: Option<usize>,
+    /// (workers) the school or training camp it builds
+    pub build_hall: Option<usize>,
+    /// (snowballers) the power-up it is on its way to a school for, or
+    /// learning there (everybody knows it; the host keeps the rest of the
+    /// trip in `lesson`)
+    pub trip: Option<crate::plugins::PowerKind>,
+    /// (snowballers) inside that school for the lesson (out of sight and
+    /// out of reach), and when it comes out (game time)
+    pub in_hall: Option<usize>,
+    pub in_hall_until: u32,
+    /// (host) its school trip: which school, who paid, where it goes after
+    pub lesson: Option<crate::school::Lesson>,
     /// (on a tower) when it went up, on its way down (and, host, when it is
     /// down), and where it is on the deck (drawing)
     pub tower_since: u32,
@@ -724,6 +738,11 @@ pub struct Textures {
     pub tower_roof: Tex,
     /// its pillars, each alone (drawn in front of penguins behind them)
     pub tower_pillars: Vec<Tex>,
+    /// the school and the training camp, finished and going up
+    pub school: Tex,
+    pub school_build: Tex,
+    pub training_camp: Tex,
+    pub training_camp_build: Tex,
 }
 
 impl Textures {
@@ -794,6 +813,10 @@ impl Textures {
                 let sheet = gfx::texture_sized("data/towerpillars.png", 128 * 7);
                 (0..7).map(|i| sheet.sub(i * 128, 0, 128, 256)).collect()
             },
+            school: gfx::texture_sized("data/school.png", 128),
+            school_build: gfx::texture_sized("data/schoolbuild.png", 128),
+            training_camp: gfx::texture_sized("data/trainingcamp.png", 128),
+            training_camp_build: gfx::texture_sized("data/trainingcampbuild.png", 128),
         }
     }
 }
@@ -901,6 +924,16 @@ pub struct World {
     /// the towers (`tower`), and when the host last moved their building on
     pub towers: Vec<crate::tower::Tower>,
     pub tower_tick_at: u32,
+    /// the schools and training camps (`hall`), and when the host last
+    /// moved their building on
+    pub halls: Vec<crate::hall::Hall>,
+    pub hall_tick_at: u32,
+    /// The school or training camp clicked on: its panel takes the
+    /// command bar's place (only while no penguins are selected).
+    pub selected_hall: Option<usize>,
+    /// (host) news from the schools and training camps for their players,
+    /// gathered for a moment so a crowd makes one line (`school::news`)
+    pub hall_news: Vec<crate::school::News>,
     /// Goes up whenever a wall tile goes up or comes down (paths round the
     /// walls are found again).
     pub wall_version: u32,
@@ -1032,6 +1065,10 @@ impl World {
             walls: Vec::new(),
             towers: Vec::new(),
             tower_tick_at: 0,
+            halls: Vec::new(),
+            hall_tick_at: 0,
+            selected_hall: None,
+            hall_news: Vec::new(),
             wall_version: 0,
             stats: BTreeMap::new(),
             watch: Default::default(),
@@ -1067,7 +1104,7 @@ impl World {
                 }
                 let idx = (y * size.0 + x) as usize;
                 w.regions[ri].tiles.push(idx);
-                tiles[idx] = Some(Tile { x, y, kind, building: None, building_root: false, resource: None, region: ri, elevation, wall: None, tower: None });
+                tiles[idx] = Some(Tile { x, y, kind, building: None, building_root: false, resource: None, region: ri, elevation, wall: None, tower: None, hall: None });
             }
         }
         w.tiles = tiles.into_iter().map(|t| t.unwrap()).collect();
@@ -1477,6 +1514,11 @@ impl World {
             tower: None,
             go_tower: None,
             build_tower: None,
+            build_hall: None,
+            trip: None,
+            in_hall: None,
+            in_hall_until: 0,
+            lesson: None,
             tower_since: 0,
             tower_leaving: false,
             tower_leave_at: None,
@@ -1491,6 +1533,24 @@ impl World {
         });
         self.buildings[igloo].units.insert(id);
         self.buildings[igloo].units_in_building.insert(id);
+    }
+
+    /// A new penguin out in the open at `pos`, at home in `igloo` (a
+    /// training camp's snowballer; a player's game makes the ones the host
+    /// tells it about).  Its index.
+    pub fn spawn_unit(&mut self, kind: UnitKind, pos: (i32, i32), igloo: usize) -> usize {
+        self.new_unit(kind, pos, igloo);
+        let ui = self.units.len() - 1;
+        self.buildings[igloo].units_in_building.remove(&ui);
+        let owner = self.buildings[igloo].player;
+        let u = &mut self.units[ui];
+        u.state = State::Stray;
+        u.last_state_sent = State::Stray;
+        u.set_go_to_building(None);
+        u.player = owner;
+        u.direction = (0, 1);
+        crate::unit::update_node(self, ui);
+        ui
     }
 
     // -- network --------------------------------------------------------------

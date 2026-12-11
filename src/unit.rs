@@ -75,8 +75,9 @@ fn try_direction(w: &mut World, ui: usize, d: (i32, i32)) -> bool {
     let Some(ti) = w.tile_index(pos.0, pos.1) else { return false };
     // the door of the igloo the penguin is heading into: always allowed
     // (other penguins standing there or having walked over it a moment
-    // ago used to keep cold penguins wandering around outside)
-    let door = w.units[ui].go_to_building().map(|b| (w.buildings[b].x, w.buildings[b].y));
+    // ago used to keep cold penguins wandering around outside); the same
+    // for the back door of the school it goes to
+    let door = w.units[ui].go_to_building().map(|b| (w.buildings[b].x, w.buildings[b].y)).or_else(|| crate::school::heading_door(w, ui));
     if door == Some(pos) && w.units[ui].state != State::Entering && w.tiles[ti].resource.is_none() {
         return true;
     }
@@ -108,7 +109,7 @@ fn try_direction(w: &mut World, ui: usize, d: (i32, i32)) -> bool {
         w.units[ui].state = State::InBuilding;
     }
     // (a wall going up: only on the way round walls, never to stay)
-    if w.tiles[ti].resource.is_some() || crate::wall::solid(w, ti) || crate::tower::blocks(w, ti) || (!on_path && crate::wall::in_the_way(w, ti)) {
+    if w.tiles[ti].resource.is_some() || crate::wall::solid(w, ti) || crate::tower::blocks(w, ti) || crate::hall::blocks(w, ti) || (!on_path && crate::wall::in_the_way(w, ti)) {
         return false;
     }
     // no slipping between the ends of a diagonal wall
@@ -338,6 +339,14 @@ fn stray(w: &mut World, ui: usize) -> Step {
     }
     // up on a tower, going up one, building one
     if let Some(s) = crate::tower::unit_step(w, ui) {
+        return s;
+    }
+    // on its way to school, or in class there
+    if let Some(s) = crate::school::unit_step(w, ui) {
+        return s;
+    }
+    // building a school or a training camp
+    if let Some(s) = crate::hall::unit_step(w, ui) {
         return s;
     }
 
@@ -689,6 +698,11 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
     if matches!(w.units[ui].state, State::Entering | State::InBuilding) {
         return;
     }
+    // on a school trip: on its way it gives it up (fish back); in class it
+    // finishes the lesson and goes there after
+    if !crate::school::new_order(w, ui, pos, ((group_size / 3) as i32).clamp(1, 3)) {
+        return;
+    }
     // up on a tower: sent to it again it stays, anywhere else it climbs
     // down first (then goes)
     if let Some(t) = w.units[ui].tower {
@@ -711,6 +725,7 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
     u.hunt = None;
     u.go_tower = None;
     u.build_tower = None;
+    u.build_hall = None;
     if u.state == State::Gathering {
         u.state = State::Stray;
     }
@@ -742,6 +757,12 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
             return;
         }
     }
+    // a school or a training camp going up: workers build it
+    if let Some(h) = crate::hall::at(w, pos.0, pos.1) {
+        if crate::hall::order(w, ui, h) {
+            return;
+        }
+    }
     // an enemy penguin: snowballers go after it until it's frozen
     if w.units[ui].kind == UnitKind::Snowballer {
         if let Some(o) = (0..w.units.len()).find(|&o| (w.units[o].x, w.units[o].y) == pos && hunt_target_ok(w, ui, o)) {
@@ -766,7 +787,7 @@ pub fn set_job(w: &mut World, ui: usize, pos: (i32, i32), run_mode: bool, group_
     } else {
         // (a power-up: right onto it; a tile nobody can stand on: next to it)
         let powerup = crate::plugins::powerups_on_ground(w).contains(&pos);
-        let blocked = w.tiles[ti].resource.is_some() || crate::wall::in_the_way(w, ti) || crate::tower::blocks(w, ti) || w.dmos.iter().any(|o| o.obstruction && o.position == pos);
+        let blocked = w.tiles[ti].resource.is_some() || crate::wall::in_the_way(w, ti) || crate::tower::blocks(w, ti) || crate::hall::blocks(w, ti) || w.dmos.iter().any(|o| o.obstruction && o.position == pos);
         let u = &mut w.units[ui];
         u.target_pos = Some(pos);
         u.stray_range = if powerup { 0 } else { ((group_size / 3) as i32).clamp(0, 3) };
@@ -941,6 +962,11 @@ pub fn disban(w: &mut World, ui: usize) {
     if matches!(w.units[ui].state, State::Entering | State::InBuilding) {
         return;
     }
+    // (a school trip: called off on the way; in class it stays by the school after)
+    crate::school::stop(w, ui);
+    if w.units[ui].in_hall.is_some() {
+        return;
+    }
     let u = &mut w.units[ui];
     u.switch_pending = false;
     u.run_mode = false;
@@ -952,6 +978,7 @@ pub fn disban(w: &mut World, ui: usize) {
     u.hunt = None;
     u.go_tower = None;
     u.build_tower = None;
+    u.build_hall = None;
     u.going_for = None;
     u.target_resource = None;
     u.gathering_from = None;

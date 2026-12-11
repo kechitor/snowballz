@@ -31,6 +31,7 @@ macro_rules! eprint {
 }
 
 mod ai;
+mod camp;
 mod chat;
 mod alerts;
 mod alliance;
@@ -47,6 +48,7 @@ mod formation;
 mod game;
 mod game_menu;
 mod gfx;
+mod hall;
 mod glass;
 mod hud;
 mod igloo;
@@ -62,6 +64,7 @@ mod path;
 mod plugins;
 mod png;
 mod rng;
+mod school;
 mod sdl;
 mod settings;
 mod sfx;

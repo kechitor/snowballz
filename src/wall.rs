@@ -141,6 +141,8 @@ pub enum WallMode {
     Ice,
     Dismantle,
     Tower,
+    /// placing a school or a training camp
+    Hall(crate::hall::HallKind),
 }
 
 /// The mouse drag while planning: a wall's line (B) or a box round wall
@@ -211,7 +213,7 @@ fn step_off(w: &mut World, wi: usize, units: &[usize]) {
 /// Can a wall tile go here?
 pub fn can_place(w: &World, x: i32, y: i32) -> bool {
     let Some(t) = w.tile(x, y) else { return false };
-    if t.building.is_some() || t.resource.is_some() || at(w, x, y).is_some() || t.tower.is_some_and(|i| w.towers[i].alive) {
+    if t.building.is_some() || t.resource.is_some() || at(w, x, y).is_some() || t.tower.is_some_and(|i| w.towers[i].alive) || crate::hall::at(w, x, y).is_some() {
         return false;
     }
     // not on (or by) an igloo door
@@ -362,7 +364,7 @@ fn workers_on(w: &World, wi: usize) -> usize {
 /// count as standing (`planned`).
 fn open(w: &World, p: (i32, i32), planned: bool) -> bool {
     let Some(t) = w.tile(p.0, p.1) else { return false };
-    if t.resource.is_some() || t.building.is_some_and(|b| w.buildings[b].y != p.1) || t.tower.is_some_and(|i| w.towers[i].alive) {
+    if t.resource.is_some() || t.building.is_some_and(|b| w.buildings[b].y != p.1) || t.tower.is_some_and(|i| w.towers[i].alive) || t.hall.is_some_and(|i| w.halls[i].alive && w.halls[i].y != p.1) {
         return false;
     }
     match t.wall {
@@ -875,6 +877,9 @@ fn send_out(w: &mut World, wi: usize, units: &[usize], exit: (i32, i32)) {
             w.units[u].wall_spot_version = w.wall_version;
         } else if w.units[u].build_wall.is_some() {
             w.units[u].wall_spot = None;
+        } else if w.units[u].lesson.is_some() {
+            // (on its way to school: it walks on anyway; an order would call
+            // its trip off)
         } else if w.units[u].target_pos != Some(far) {
             // (running: no stopping to fight or make snowballs on the way)
             crate::unit::set_job(w, u, far, true, units.len());
@@ -1470,7 +1475,7 @@ fn draw_plan(w: &mut World) {
             }
         }
         // (drawn by `tower::draw_labels`)
-        WallMode::Tower => {}
+        WallMode::Tower | WallMode::Hall(_) => {}
     }
 }
 

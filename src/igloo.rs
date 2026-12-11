@@ -157,6 +157,8 @@ pub fn tick(w: &mut World) {
             // than the new owner's: they are thrown out next frame)
             let r = w.buildings[bi].region;
             w.set_region_player(r, Some(leader));
+            // (the schools and training camps by it go with it)
+            crate::hall::igloo_taken(w, bi, leader);
             end_siege(w, bi);
             continue;
         }

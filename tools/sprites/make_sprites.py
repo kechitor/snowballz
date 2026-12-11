@@ -1,5 +1,5 @@
 """The penguin sprite sheets, trees, ice pinnacles, igloo, crystals, snow
-mounds, towers, frozen penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
+mounds, towers, the school and training camp, frozen penguins, markers and snow walls, rendered from the original Blender files at 4 times the old
 size; and the fish holes (no Blender files) from painted pictures.
 
     python3 tools/sprites/make_sprites.py BLENDS_DIR [BLENDER_2.79] [NAME,NAME...]
@@ -33,6 +33,8 @@ STARTS = [1, 21, 41, 61, 81, 101, 121, 151]
 
 # set up to render at 4 times the game's size already
 LARGE = {'crystal', 'worker_gathering_ice'}
+# set up to render at twice the game's size already
+HALF = {'trainingcamp'}
 
 # sheet: (blend file, mode, idle frames from (blend file, mode) or None)
 SHEETS = {
@@ -87,6 +89,12 @@ PICTURES = {
     'towerbuild': ((128, 256), [('tower2', 0, 0, 1)]),
     # its roof alone, drawn over the penguins on its deck
     'towerroof': ((128, 256), [('tower', 0, 0, 1)]),
+    # the school and the training camp, finished and going up (the igloo's
+    # camera and size)
+    'school': ((128, 128), [('school', 0, 0, 1)]),
+    'schoolbuild': ((128, 128), [('school_const', 0, 0, 1)]),
+    'trainingcamp': ((128, 128), [('trainingcamp', 0, 0, 1)]),
+    'trainingcampbuild': ((128, 128), [('trainingcamp_const', 0, 0, 1)]),
     'crystal': ((32, 32), [('crystal', 0, -1, 1)]),
     'crystalempty': ((32, 32), [('crystalempty', 0, -1, 1)]),
     # a block of ice, full and used up
@@ -154,7 +162,7 @@ def render(blender, blends, tmp, blend, mode, frames):
         os.makedirs(out, exist_ok=True)
         todo = [f for f in frames if not os.path.exists('%s/%04d.png' % (out, f))]
         if todo:
-            scale = 1 if blend in LARGE else SCALE
+            scale = 1 if blend in LARGE else SCALE // 2 if blend in HALF else SCALE
             blender_run(blender, os.path.join(blends, blend + '.blend'), 'render.py', out, mode, str(scale), ','.join(map(str, todo)))
     return lambda f: Image.open('%s/%04d.png' % (out, f)).convert('RGBA')
 

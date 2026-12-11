@@ -5,6 +5,7 @@ use crate::clock;
 use crate::game::Session;
 use crate::gfx;
 use crate::hud::{self, PanelClick};
+use crate::plugins::PowerKind;
 use crate::menu;
 use crate::net::Msg;
 use crate::sdl;
@@ -73,6 +74,10 @@ fn end_select(w: &mut World) {
     let (sy, ey) = (start.1.min(end.1), start.1.max(end.1));
     let t = gfx::time();
     for ui in 0..w.units.len() {
+        // (not the ones out of sight: in class, climbing in a tower)
+        if w.units[ui].in_hall.is_some() || crate::tower::hidden(w, ui) {
+            continue;
+        }
         let (cx, cy) = w.units[ui].sprite_xy(t);
         if cx + 32.0 > sx && cx < ex && cy + 32.0 > sy && cy < ey && w.me.is_some() && w.igloo_player(ui) == w.me {
             if ctrl && w.selected.contains(&ui) {
@@ -86,6 +91,14 @@ fn end_select(w: &mut World) {
     }
     w.select_box_start = None;
     w.select_box_end = None;
+    // a click on a school or training camp of mine (no penguin there): its
+    // panel; anywhere else it goes
+    let click = (end.0 - start.0).abs() < 6.0 && (end.1 - start.1).abs() < 6.0;
+    if !w.selected.is_empty() {
+        w.selected_hall = None;
+    } else if !(shift || ctrl) {
+        w.selected_hall = if click { crate::hall::pick(w, start).filter(|&h| w.me.is_some() && w.halls[h].owner == w.me) } else { None };
+    }
 }
 
 /// How soon a second order to the same penguins must follow the first to
@@ -160,6 +173,12 @@ fn set_job(w: &mut World, pos: (f64, f64), run_mode: bool) {
     if wall::at(w, tile.0, tile.1).is_none() && crate::tower::at(w, tile.0, tile.1).is_none() {
         if let Some(t) = crate::tower::pick(w, (w.view.x + x, w.view.y + y)) {
             tile = (w.towers[t].x, w.towers[t].y);
+        }
+    }
+    // clicked on a school's or a training camp's picture: that hall
+    if wall::at(w, tile.0, tile.1).is_none() && crate::tower::at(w, tile.0, tile.1).is_none() && crate::hall::at(w, tile.0, tile.1).is_none() {
+        if let Some(h) = crate::hall::pick(w, (w.view.x + x, w.view.y + y)) {
+            tile = (w.halls[h].x, w.halls[h].y + 1);
         }
     }
     // clicked on an enemy penguin's or a resource's picture (they stand up
@@ -309,7 +328,7 @@ fn selected_workers(w: &World) -> Vec<usize> {
 /// take down (with workers selected).
 pub fn wall_mode(w: &mut World, mode: WallMode) {
     if selected_workers(w).is_empty() {
-        w.notice("Select some workers first: they build walls and towers, and take walls down");
+        w.notice("Select some workers first: they build walls, towers, schools and training camps, and take walls down");
         return;
     }
     w.wall_mode = if w.wall_mode == Some(mode) { None } else { Some(mode) };
@@ -340,6 +359,14 @@ fn wall_press(w: &mut World, button: u8, tile: (i32, i32)) {
     if w.wall_mode == Some(WallMode::Tower) {
         match button {
             1 => place_tower(w),
+            3 => leave_wall_mode(w),
+            _ => {}
+        }
+        return;
+    }
+    if let Some(WallMode::Hall(kind)) = w.wall_mode {
+        match button {
+            1 => place_hall(w, kind),
             3 => leave_wall_mode(w),
             _ => {}
         }
@@ -390,6 +417,20 @@ fn place_tower(w: &mut World) {
     match crate::tower::request_place(w, ox, oy, &workers) {
         Ok(()) => {
             w.notice(&format!("Tower placed: {} paid ({} building it)", crate::tower::cost_text(), plural(workers.len(), "worker")));
+            done_planning(w);
+        }
+        Err(e) => w.notice(&e),
+    }
+}
+
+/// Put a school or a training camp down where the mouse is.
+fn place_hall(w: &mut World, kind: crate::hall::HallKind) {
+    let workers = selected_workers(w);
+    let (x, y) = scaled_mouse(w);
+    let (ox, oy) = crate::hall::origin_at((w.view.x + x, w.view.y + y));
+    match crate::hall::request_place(w, kind, ox, oy, &workers) {
+        Ok(()) => {
+            w.notice(&format!("{} placed: {} paid ({} building it)", kind.name(), crate::hall::cost_text(kind), plural(workers.len(), "worker")));
             done_planning(w);
         }
         Err(e) => w.notice(&e),
@@ -452,9 +493,128 @@ fn box_job(w: &mut World, mode: WallMode, d: wall::Drag) {
             wall::request_dismantle(w, &tiles, &workers);
             w.notice(&format!("Taking down {} (faster from behind the wall)", plural(tiles.len(), "wall tile")));
         }
-        WallMode::Build | WallMode::Tower => {}
+        WallMode::Build | WallMode::Tower | WallMode::Hall(_) => {}
     }
     done_planning(w);
+}
+
+/// The letter of a key (for the keys that are letters).
+fn key_name(key: i32) -> &'static str {
+    match key {
+        sdl::K_Q => "Q",
+        sdl::K_E => "E",
+        sdl::K_R => "R",
+        _ => "",
+    }
+}
+
+/// Q / E / R, or a power-up's button: the selected snowballers without
+/// that power-up go to school for it.
+fn buy_power(w: &mut World, p: PowerKind) {
+    let sb: Vec<usize> = w.selected.iter().copied().filter(|&u| w.units[u].kind == UnitKind::Snowballer).collect();
+    if sb.is_empty() {
+        w.notice("Select some snowballers first: they go to school for power-ups");
+        return;
+    }
+    let plan = crate::school::request(w, p, &sb);
+    w.notice(&crate::school::plan_text(p, &plan));
+    // (where they go, marked like an order)
+    if let Some(&first) = plan.go.first() {
+        let (cx, cy) = plan.go.iter().fold((0, 0), |a, &u| (a.0 + w.units[u].x, a.1 + w.units[u].y));
+        let n = plan.go.len() as i32;
+        let at = (cx / n, cy / n);
+        let near = crate::school::nearest_school(w, w.igloo_player(first), at);
+        if let Some(hi) = near {
+            let h = &w.halls[hi];
+            let (x, y) = ((h.x * 32 + 64 - 16) as f64, ((h.y + crate::hall::SIZE) * 32 + 8 - 23) as f64 - w.elevation(h.x, h.y) * ELEV_MULT);
+            let color = w.me.and_then(|p| w.players.get(&p)).map(|p| p.color).unwrap_or([255; 3]);
+            let now = w.now();
+            w.imprints.run_moves.add_rgb(x, y, color, now);
+        }
+    }
+}
+
+/// My finished training camp whose panel shows.
+fn shown_camp(w: &World) -> Option<usize> {
+    crate::hall::shown(w).filter(|&h| w.halls[h].kind == crate::hall::HallKind::TrainingCamp && w.halls[h].built())
+}
+
+/// Q / Train: `n` more snowballers (Shift: a batch); Del / Cancel: n < 0.
+fn train(w: &mut World, n: i32) {
+    let Some(hi) = shown_camp(w) else { return };
+    let text = crate::camp::request_queue(w, hi, n);
+    if !text.is_empty() {
+        w.notice(&text);
+    }
+}
+
+/// R / Repeat: the camp keeps training while the fish lasts, or stops.
+fn toggle_repeat(w: &mut World) {
+    let Some(hi) = shown_camp(w) else { return };
+    let on = !w.halls[hi].repeat;
+    if crate::camp::request_set(w, hi, crate::camp::Setting::Repeat(on)) {
+        w.notice(if on {
+            "Repeat on: the camp trains another snowballer whenever its queue runs out, while the fish lasts"
+        } else {
+            "Repeat off: the camp trains what is in its queue"
+        });
+    }
+}
+
+/// E / Then school: the next power-up new snowballers fetch first (or none).
+fn cycle_recruit(w: &mut World) {
+    let Some(hi) = shown_camp(w) else { return };
+    let next = crate::camp::next_recruit(w.halls[hi].recruit);
+    if !crate::camp::request_set(w, hi, crate::camp::Setting::Recruit(next)) {
+        return;
+    }
+    let text = match next {
+        Some(p) => {
+            let later = if crate::school::has_school(w, w.me) { "" } else { " (once you have a school)" };
+            format!("New snowballers fetch {} from a school first ({} fish each){}", p.label().to_lowercase(), crate::school::price(p), later)
+        }
+        None => "New snowballers go straight to the rally point".to_string(),
+    };
+    w.notice(&text);
+}
+
+/// The Rally point button: clears it, or says how to set it.
+fn rally_button(w: &mut World) {
+    let Some(hi) = shown_camp(w) else { return };
+    if w.halls[hi].rally.is_some() {
+        crate::camp::request_set(w, hi, crate::camp::Setting::Rally(None));
+        w.notice("Rally point cleared: new snowballers wait by the camp");
+    } else {
+        w.notice("Right-click the map (or the minimap) where new snowballers should go");
+    }
+}
+
+/// Right click with my training camp selected: new snowballers go there
+/// (on the camp itself: they wait by it).
+fn set_rally(w: &mut World, tile: (i32, i32)) {
+    let Some(hi) = shown_camp(w) else { return };
+    if w.tile_index(tile.0, tile.1).is_none() {
+        return;
+    }
+    if crate::hall::at(w, tile.0, tile.1) == Some(hi) {
+        crate::camp::request_set(w, hi, crate::camp::Setting::Rally(None));
+        w.notice("Rally point cleared: new snowballers wait by the camp");
+        return;
+    }
+    if crate::camp::request_set(w, hi, crate::camp::Setting::Rally(Some(tile))) {
+        let color = w.me.and_then(|p| w.players.get(&p)).map(|p| p.color).unwrap_or([255; 3]);
+        let (x, y) = ((tile.0 * 32) as f64, (tile.1 * 32 + 16 - 23) as f64 - w.elevation(tile.0, tile.1) * ELEV_MULT);
+        let now = w.now();
+        w.imprints.moves.add_rgb(x, y, color, now);
+        w.notice("Rally point set: new snowballers from this camp go there");
+    }
+}
+
+/// Its picture in the panel: look at the hall.
+fn look_at_hall(w: &mut World) {
+    let Some(hi) = crate::hall::shown(w) else { return };
+    let (x, y) = ((w.halls[hi].x * 32 + 64) as f64, (w.halls[hi].y * 32 + 64) as f64);
+    look_at(w, x, y);
 }
 
 /// Make the selected penguins squad `n` (Ctrl+n), or add them to it
@@ -492,6 +652,7 @@ pub fn tap_squad(w: &mut World, n: usize) {
     let now = w.now();
     let again = w.last_squad_tap.is_some_and(|(m, t)| m == n && now.wrapping_sub(t) < SQUAD_DOUBLE_TAP_MS);
     w.last_squad_tap = Some((n, now));
+    w.selected_hall = None;
     for &u in &w.selected {
         w.units[u].selected = false;
     }
@@ -642,9 +803,21 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                     handle_chatting(w, key);
                     continue;
                 }
+                let shift = e.key_mod() & sdl::KMOD_SHIFT != 0;
                 match key {
                     sdl::K_ESCAPE if w.wall_drag.is_some() => w.wall_drag = None,
                     sdl::K_ESCAPE if w.wall_mode.is_some() => leave_wall_mode(w),
+                    sdl::K_ESCAPE if w.selected.is_empty() && crate::hall::shown(w).is_some() => w.selected_hall = None,
+                    // power-ups from a school (snowballers selected)
+                    sdl::K_Q | sdl::K_E | sdl::K_R if !w.selected.is_empty() => {
+                        let p = crate::school::POWERS.into_iter().find(|&p| crate::school::key(p) == key_name(key)).unwrap_or(PowerKind::DoubleSnowball);
+                        buy_power(w, p);
+                    }
+                    // a training camp's panel
+                    sdl::K_Q if shown_camp(w).is_some() => train(w, if shift { crate::camp::BATCH } else { 1 }),
+                    sdl::K_DELETE | sdl::K_BACKSPACE if shown_camp(w).is_some() => train(w, -1),
+                    sdl::K_R if shown_camp(w).is_some() => toggle_repeat(w),
+                    sdl::K_E if shown_camp(w).is_some() => cycle_recruit(w),
                     sdl::K_ESCAPE => {
                         let title = if w.spectating {
                             "You were defeated"
@@ -717,6 +890,7 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                             look_at(w, tx * 32.0, ty * 32.0);
                             w.minimap_drag = true;
                         }
+                        3 if w.selected.is_empty() && shown_camp(w).is_some() => set_rally(w, (tx.floor() as i32, ty.floor() as i32)),
                         3 if !w.selected.is_empty() => {
                             let (x, y) = (tx.floor() as i32, ty.floor() as i32);
                             let e = w.elevation(x, y) * crate::world::ELEV_MULT;
@@ -756,6 +930,10 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                                 w.select_box_start = Some((w.view.x + p.0, w.view.y + p.1));
                             }
                             2 => set_job(w, p, true),
+                            3 if w.selected.is_empty() && shown_camp(w).is_some() => {
+                                let tile = w.canvas_to_map(p.0, p.1);
+                                set_rally(w, tile);
+                            }
                             3 => set_job(w, p, false),
                             _ => {}
                         }
@@ -774,9 +952,25 @@ pub fn handle_events(w: &mut World, s: &mut Session, dt: u32) -> bool {
                         PanelClick::IceWall => wall_mode(w, WallMode::Ice),
                         PanelClick::TakeDown => wall_mode(w, WallMode::Dismantle),
                         PanelClick::Tower => wall_mode(w, WallMode::Tower),
+                        PanelClick::School => wall_mode(w, WallMode::Hall(crate::hall::HallKind::School)),
+                        PanelClick::TrainingCamp => wall_mode(w, WallMode::Hall(crate::hall::HallKind::TrainingCamp)),
                         PanelClick::LeaveTower => leave_tower(w),
                         PanelClick::SwitchClass => switch_class(w),
                         PanelClick::Formation => crate::formation::toggle(w),
+                        PanelClick::Power(p) => buy_power(w, p),
+                        PanelClick::LookAtHall => look_at_hall(w),
+                        PanelClick::Train => {
+                            let shift = sdl::mod_state() & sdl::KMOD_SHIFT != 0;
+                            train(w, if shift { crate::camp::BATCH } else { 1 });
+                        }
+                        PanelClick::Untrain => train(w, -1),
+                        PanelClick::Repeat => toggle_repeat(w),
+                        PanelClick::Recruit => cycle_recruit(w),
+                        PanelClick::Rally => rally_button(w),
+                        PanelClick::Lesson(p) => {
+                            let s = crate::school::price(p);
+                            w.notice(&format!("{}: {}. Select snowballers and press {} ({} fish each)", p.label(), crate::school::blurb(p), crate::school::key(p), s));
+                        }
                         PanelClick::Nothing => {}
                     }
                 }

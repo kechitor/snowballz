@@ -177,7 +177,7 @@ fn sheet_name(w: &World, u: &Unit) -> Option<String> {
         State::Throwing => "throwing".into(),
         State::GettingSnowball => "getting_snowball".into(),
         // (snow is dug out with the crystal pick, like walls are built)
-        State::Gathering if matches!(gathered(w, u), Some(ResKind::Crystal | ResKind::Snow | ResKind::Ice | ResKind::IceMound)) || wall_worked(w, u).is_some() || u.build_tower.is_some() || crate::tower::at(w, u.x + u.direction.0, u.y + u.direction.1).is_some() => "gatheringcrystal".into(),
+        State::Gathering if matches!(gathered(w, u), Some(ResKind::Crystal | ResKind::Snow | ResKind::Ice | ResKind::IceMound)) || wall_worked(w, u).is_some() || u.build_tower.is_some() || u.build_hall.is_some() || crate::tower::at(w, u.x + u.direction.0, u.y + u.direction.1).is_some() || crate::hall::at(w, u.x + u.direction.0, u.y + u.direction.1).is_some() => "gatheringcrystal".into(),
         State::Gathering => "gathering".into(),
         _ if u.kind == UnitKind::Worker && u.holding.is_some() => format!("walk{}", u.holding.unwrap().name()),
         _ => "walk".into(),
@@ -247,11 +247,13 @@ fn gather_spot(w: &World, u: &Unit, x: f64, y: f64, feet: Option<(f64, f64)>) ->
     }
     let feet = feet?;
     let (dx, dy) = u.direction;
-    // building a tower: round the foot of its scaffolding
-    if let Some((spot, centre)) = crate::tower::build_spot(w, u) {
+    // building a tower (round the foot of its scaffolding), a school or a
+    // training camp (round its foot)
+    if let Some((spot, centre)) = crate::tower::build_spot(w, u).or_else(|| crate::hall::build_spot(w, u)) {
         let (sx, sy) = (spot.0 - (x + feet.0), spot.1 - (y + feet.1));
         let l = (sx * sx + sy * sy).sqrt();
-        let m = if l > 40.0 { 40.0 / l } else { 1.0 };
+        let reach = crate::hall::BUILD_REACH;
+        let m = if l > reach { reach / l } else { 1.0 };
         return Some(GatherSpot { aim: (sx * m, sy * m), centre, line: false });
     }
     let ti = w.tile_index(u.x + dx, u.y + dy)?;
@@ -447,6 +449,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     let view4 = (v.x, v.y, vw, vh);
     crate::wall::draw(w, view4);
     crate::tower::draw(w, view4);
+    crate::hall::draw(w, view4);
     let detail = settings::option_int("snowballdetail");
     if detail >= 2 {
         w.imprints.snowball.draw(now, view4);
@@ -475,8 +478,8 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
         unit::animate(w, ui, dt as f64);
         crate::tower::animate_on_top(w, ui);
         let (cx, cy) = w.units[ui].sprite_xy(gfx::time());
-        // (climbing up or down inside a tower: out of sight)
-        if crate::tower::hidden(w, ui) {
+        // (climbing up or down inside a tower, in class at a school: out of sight)
+        if crate::tower::hidden(w, ui) || w.units[ui].in_hall.is_some() {
             continue;
         }
         if cx + 64.0 > v.x && cx < v.x + vw + 64.0 && cy + 64.0 > v.y && cy < v.y + vh + 64.0 {
@@ -532,6 +535,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
 
     crate::wall::draw_bars(w, view4);
     crate::tower::draw_labels(w, view4);
+    crate::hall::draw_labels(w, view4);
     w.imprints.moves.draw(now, view4);
     w.imprints.run_moves.draw(now, view4);
     w.imprints.gather_moves.draw(now, view4);
@@ -566,6 +570,7 @@ pub fn draw(s: &mut Session, w: &mut World, dt: u32) {
     draw_drop_countdown(w, now);
     crate::hud::draw_squads(w);
     crate::hud::draw_wall_mode(w);
+    crate::hud::draw_hall_hint(w);
     crate::hud::draw_alert(w);
     crate::hud::draw_crystal_race(w);
     crate::hud::draw_alliances(w);

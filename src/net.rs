@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 5555;
 /// Bumped whenever the messages change: games of another protocol are
 /// refused with a clear reason.
-pub const PROTOCOL: u16 = 7;
+pub const PROTOCOL: u16 = 9;
 pub type ConnId = u32;
 
 /// A ping this often ...

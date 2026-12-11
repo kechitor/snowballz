@@ -45,7 +45,7 @@ fn blocked(w: &World, p: (i32, i32), goal: (i32, i32)) -> bool {
         return false;
     }
     let t = &w.tiles[ti];
-    if t.resource.is_some() || crate::wall::solid(w, ti) || crate::tower::blocks(w, ti) {
+    if t.resource.is_some() || crate::wall::solid(w, ti) || crate::tower::blocks(w, ti) || crate::hall::blocks(w, ti) {
         return true;
     }
     // (penguins can walk on the top row of an igloo, and into its door)

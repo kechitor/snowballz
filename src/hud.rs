@@ -5,6 +5,8 @@
 
 use crate::gfx;
 use crate::glass::{self, Icon};
+use crate::hall::{HallKind, BUILD_MS};
+use crate::plugins::PowerKind;
 use crate::world::*;
 
 /// The gap between the HUD and the screen's edges.
@@ -79,7 +81,24 @@ pub enum PanelClick {
     SwitchClass,
     Formation,
     Tower,
+    School,
+    TrainingCamp,
     LeaveTower,
+    /// the selected snowballers go to school for this power-up
+    Power(PowerKind),
+    /// (a hall's panel) its picture: look at it
+    LookAtHall,
+    /// (training camp) one more in the queue (Shift: `camp::BATCH`), and
+    /// the last one off again
+    Train,
+    Untrain,
+    /// (training camp) Repeat on / off; the power-up new ones fetch first;
+    /// where they go
+    Repeat,
+    Recruit,
+    Rally,
+    /// (school) a power-up's tile: what it costs and does
+    Lesson(PowerKind),
     Nothing,
 }
 
@@ -88,6 +107,11 @@ const PORTRAIT_W: f64 = 74.0;
 const TILE_H: f64 = 86.0;
 const INFO_W: f64 = 150.0;
 const ACTION_W: f64 = 84.0;
+/// (a hall's panel) its picture, and what it is doing
+const HALL_PORTRAIT_W: f64 = 96.0;
+const HALL_INFO_W: f64 = 200.0;
+/// The power-up icons in the info part (screen pixels).
+const MINI_ICON: f64 = 16.0;
 
 /// Where the bar is (x, top, width, height; y down) and its parts.
 struct Bar {
@@ -96,14 +120,73 @@ struct Bar {
     w: f64,
     h: f64,
     portraits: Vec<(f64, UnitKind, usize)>,
+    /// a school's or training camp's panel (no penguins selected)
+    hall: Option<usize>,
     info_x: f64,
+    info_w: f64,
     divider_x: f64,
     actions: Vec<(f64, f64, PanelClick)>,
 }
 
+/// The power-ups the selected snowballers carry (how many of each), and
+/// how many of them are on a school trip.
+fn carried_counts(w: &World) -> (Vec<(PowerKind, usize)>, usize) {
+    let mut counts: Vec<(PowerKind, usize)> = crate::school::POWERS.iter().map(|&p| (p, 0)).collect();
+    let mut trips = 0;
+    for &u in &w.selected {
+        if w.units[u].kind != UnitKind::Snowballer {
+            continue;
+        }
+        if let Some(p) = crate::plugins::carried(w, u) {
+            if let Some(c) = counts.iter_mut().find(|c| c.0 == p) {
+                c.1 += 1;
+            }
+        }
+        if w.units[u].trip.is_some() {
+            trips += 1;
+        }
+    }
+    counts.retain(|c| c.1 > 0);
+    (counts, trips)
+}
+
+fn trips_text(trips: usize) -> String {
+    format!("{} to school", trips)
+}
+
+/// The row after "Warmth": an icon and a number per power-up carried, and
+/// the school trips.  Its width.
+fn carried_row(w: &World, x: f64, top: f64, draw: bool) -> f64 {
+    let (counts, trips) = carried_counts(w);
+    let sh = w.view.h as f64;
+    let mut cx = x;
+    for (p, n) in counts {
+        if draw {
+            gfx::texture(p.image()).draw(cx, sh - top - MINI_ICON, [1.0; 4], MINI_ICON / 32.0);
+            glass::text(w.stat_font, cx + MINI_ICON + 2.0, top - 1.0, &n.to_string(), glass::TEXT);
+        }
+        cx += MINI_ICON + 2.0 + glass::text_w(w.stat_font, &n.to_string()) + 8.0;
+    }
+    if trips > 0 {
+        let t = trips_text(trips);
+        if draw {
+            glass::text(w.stat_font, cx, top - 1.0, &t, glass::ICE);
+        }
+        cx += glass::text_w(w.stat_font, &t) + 8.0;
+    }
+    cx - x
+}
+
+/// The selected snowballers (mine).
+fn selected_snowballers(w: &World) -> Vec<usize> {
+    let mut v: Vec<usize> = w.selected.iter().copied().filter(|&u| w.units[u].kind == UnitKind::Snowballer).collect();
+    v.sort_unstable();
+    v
+}
+
 fn bar(w: &World) -> Option<Bar> {
     if w.selected.is_empty() {
-        return None;
+        return crate::hall::shown(w).map(|hi| hall_bar(w, hi));
     }
     let (workers, snowballers) = selected_counts(w);
     let mut x = PAD;
@@ -115,18 +198,29 @@ fn bar(w: &World) -> Option<Bar> {
         }
     }
     let info_x = x + 6.0;
-    let divider_x = info_x + INFO_W + 14.0;
+    let row = carried_row(w, 0.0, 0.0, false);
+    let info_w = if row > 0.0 { INFO_W.max(glass::text_w(w.stat_font, "Warmth") + 12.0 + row) } else { INFO_W };
+    let divider_x = info_x + info_w + 14.0;
     x = divider_x + 15.0;
     let mut actions = vec![(x, ACTION_W, PanelClick::Disband)];
     x += ACTION_W + 8.0;
     if snowballers > 0 {
         actions.push((x, ACTION_W, PanelClick::Formation));
         x += ACTION_W + 8.0;
+        // (a school of mine: its power-ups)
+        if crate::school::has_school(w, w.me) {
+            for p in crate::school::POWERS {
+                actions.push((x, ACTION_W, PanelClick::Power(p)));
+                x += ACTION_W + 8.0;
+            }
+        }
     }
     if workers > 0 {
-        for a in [PanelClick::SnowWall, PanelClick::IceWall, PanelClick::TakeDown, PanelClick::Tower] {
-            actions.push((x, ACTION_W, a));
-            x += ACTION_W + 8.0;
+        for a in [PanelClick::SnowWall, PanelClick::IceWall, PanelClick::TakeDown, PanelClick::Tower, PanelClick::School, PanelClick::TrainingCamp] {
+            // ("Training camp" needs a wider tile)
+            let aw = if a == PanelClick::TrainingCamp { ACTION_W + 30.0 } else { ACTION_W };
+            actions.push((x, aw, a));
+            x += aw + 8.0;
         }
     }
     if w.selected.iter().any(|&u| w.units[u].tower.is_some()) {
@@ -135,12 +229,46 @@ fn bar(w: &World) -> Option<Bar> {
     }
     actions.push((x, 100.0, PanelClick::SwitchClass));
     x += 100.0 + PAD;
+    let (left, top, h) = bar_place(w, x);
+    Some(Bar { x: left, top, w: x, h, portraits, hall: None, info_x, info_w, divider_x, actions })
+}
+
+/// A bar `width` wide: its left, top and height (in the middle, but not
+/// over the minimap).
+fn bar_place(w: &World, width: f64) -> (f64, f64, f64) {
     let (vw, vh) = (w.view.w as f64, w.view.h as f64);
     let h = TILE_H + 2.0 * PAD;
-    // in the middle, but not over the minimap
     let right = if w.draw_minimap { minimap_rect(w).0 - 8.0 - MARGIN } else { vw - MARGIN };
-    let left = ((vw - x) / 2.0).min(right - x).max(MARGIN).round();
-    Some(Bar { x: left, top: vh - MARGIN - h, w: x, h, portraits, info_x, divider_x, actions })
+    let left = ((vw - width) / 2.0).min(right - width).max(MARGIN).round();
+    (left, vh - MARGIN - h, h)
+}
+
+/// A school's or training camp's panel: its picture, what it is doing,
+/// and (finished) what it can do.
+fn hall_bar(w: &World, hi: usize) -> Bar {
+    let h = &w.halls[hi];
+    let info_x = PAD + HALL_PORTRAIT_W + 8.0 + 6.0;
+    let divider_x = info_x + HALL_INFO_W + 14.0;
+    let mut x = divider_x + 15.0;
+    let list: Vec<(PanelClick, f64)> = match (h.built(), h.kind) {
+        (false, _) => Vec::new(),
+        (true, HallKind::TrainingCamp) => vec![
+            (PanelClick::Train, ACTION_W),
+            (PanelClick::Untrain, ACTION_W),
+            (PanelClick::Repeat, ACTION_W),
+            (PanelClick::Recruit, ACTION_W + 16.0),
+            (PanelClick::Rally, ACTION_W + 12.0),
+        ],
+        (true, HallKind::School) => crate::school::POWERS.iter().map(|&p| (PanelClick::Lesson(p), ACTION_W + 36.0)).collect(),
+    };
+    let mut actions = Vec::new();
+    for (a, aw) in list {
+        actions.push((x, aw, a));
+        x += aw + 8.0;
+    }
+    let width = if actions.is_empty() { info_x + HALL_INFO_W + PAD } else { x - 8.0 + PAD };
+    let (left, top, bh) = bar_place(w, width);
+    Bar { x: left, top, w: width, h: bh, portraits: Vec::new(), hall: Some(hi), info_x, info_w: HALL_INFO_W, divider_x, actions }
 }
 
 fn action_text(a: PanelClick) -> (&'static str, &'static str, String) {
@@ -153,13 +281,171 @@ fn action_text(a: PanelClick) -> (&'static str, &'static str, String) {
         PanelClick::Formation => ("F", "Formation", String::new()),
         PanelClick::LeaveTower => ("L", "Leave tower", "come down".into()),
         PanelClick::Tower => ("G", "Tower", crate::tower::COST.iter().map(|&(k, n)| format!("{}{}", n, &k.name()[..1])).collect::<Vec<_>>().join(" ")),
+        PanelClick::School => ("", "School", crate::hall::cost_short(HallKind::School)),
+        PanelClick::TrainingCamp => ("", "Training camp", crate::hall::cost_short(HallKind::TrainingCamp)),
+        PanelClick::Power(p) => (crate::school::key(p), p.label(), format!("{} fish", crate::school::price(p))),
+        PanelClick::Train => ("Q", "Train", format!("{} fish", crate::camp::TRAIN_FISH)),
+        PanelClick::Untrain => ("Del", "Cancel", "fish back".into()),
+        PanelClick::Repeat => ("R", "Repeat", String::new()),
+        PanelClick::Recruit => ("E", "Then school", String::new()),
+        PanelClick::Rally => ("", "Rally point", String::new()),
+        PanelClick::Lesson(p) => ("", p.label(), format!("{} fish", crate::school::price(p))),
         _ => ("", "", String::new()),
+    }
+}
+
+/// How an action's tile looks.
+struct Look {
+    key: &'static str,
+    label: &'static str,
+    sub: String,
+    /// on / chosen
+    lit: bool,
+    /// can't be done now (greyed out)
+    dim: bool,
+    /// a power-up's picture by the key
+    icon: Option<PowerKind>,
+    /// a number in its corner
+    badge: Option<String>,
+    /// the gold one (Change class)
+    gold: bool,
+}
+
+/// How action `a` looks now.
+fn look(w: &World, a: PanelClick, hall: Option<usize>) -> Look {
+    let (key, label, sub) = action_text(a);
+    let mut l = Look { key, label, sub, lit: false, dim: false, icon: None, badge: None, gold: a == PanelClick::SwitchClass };
+    let fish = w.me.map(|p| crate::tower::stock(w, p, ResKind::Fish)).unwrap_or(0);
+    let camp = hall.map(|h| &w.halls[h]);
+    match a {
+        PanelClick::Formation => {
+            l.lit = crate::formation::selected_on(w);
+            l.sub = if l.lit { "on".into() } else { "off".into() };
+        }
+        PanelClick::SnowWall | PanelClick::IceWall | PanelClick::TakeDown | PanelClick::Tower | PanelClick::School | PanelClick::TrainingCamp => {
+            use crate::wall::WallMode as M;
+            l.lit = matches!(
+                (a, w.wall_mode),
+                (PanelClick::SnowWall, Some(M::Build))
+                    | (PanelClick::IceWall, Some(M::Ice))
+                    | (PanelClick::TakeDown, Some(M::Dismantle))
+                    | (PanelClick::Tower, Some(M::Tower))
+                    | (PanelClick::School, Some(M::Hall(HallKind::School)))
+                    | (PanelClick::TrainingCamp, Some(M::Hall(HallKind::TrainingCamp)))
+            );
+        }
+        PanelClick::Power(p) => {
+            l.icon = Some(p);
+            let plan = crate::school::plan(w, w.me, p, &selected_snowballers(w));
+            let n = plan.go.len();
+            l.dim = n == 0;
+            l.sub = if n == 1 {
+                format!("{} fish", plan.fish)
+            } else if n > 1 {
+                format!("{} x {} fish", n, crate::school::price(p))
+            } else if plan.poor > 0 {
+                "no fish".into()
+            } else if plan.have > 0 {
+                "have it".into()
+            } else {
+                "can't go".into()
+            };
+            if plan.have > 0 {
+                l.badge = Some(plan.have.to_string());
+            }
+        }
+        PanelClick::Train => {
+            let q = camp.map(|h| h.queue).unwrap_or(0);
+            l.dim = fish < crate::camp::TRAIN_FISH || q >= crate::camp::MAX_QUEUE;
+            if q > 0 {
+                l.badge = Some(q.to_string());
+            }
+        }
+        PanelClick::Untrain => l.dim = camp.is_none_or(|h| h.queue == 0),
+        PanelClick::Repeat => {
+            l.lit = camp.is_some_and(|h| h.repeat);
+            l.sub = match camp {
+                Some(h) if h.repeat && h.waiting => "on: no fish".into(),
+                Some(h) if h.repeat => "on".into(),
+                _ => "off".into(),
+            };
+        }
+        PanelClick::Recruit => {
+            let r = camp.and_then(|h| h.recruit);
+            l.lit = r.is_some();
+            l.icon = r;
+            l.sub = match r {
+                Some(p) => format!("{} ({}f)", p.label().to_lowercase(), crate::school::price(p)),
+                None => "no".into(),
+            };
+            if r.is_some() && !crate::school::has_school(w, w.me) {
+                l.sub = "no school yet".into();
+            }
+        }
+        PanelClick::Rally => {
+            let set = camp.is_some_and(|h| h.rally.is_some());
+            l.lit = set;
+            l.sub = if set { "set (click: clear)".into() } else { "right-click map".into() };
+        }
+        PanelClick::Lesson(p) => {
+            l.icon = Some(p);
+            let mine: Vec<usize> = (0..w.units.len()).filter(|&u| w.igloo_player(u) == w.me && w.units[u].kind == UnitKind::Snowballer).collect();
+            let n = mine.iter().filter(|&&u| crate::plugins::carried(w, u) == Some(p)).count();
+            l.sub = format!("{} fish, {} have it", crate::school::price(p), n);
+        }
+        _ => {}
+    }
+    l
+}
+
+/// One of the bar's tiles.
+fn draw_action(w: &World, x: f64, top: f64, aw: f64, l: &Look, hover: bool) {
+    if l.gold {
+        glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 0.79, 0.3, if hover { 0.24 } else { 0.14 }]);
+        glass::outline(x, top, aw, TILE_H, 10.0, [1.0, 0.79, 0.3, 0.6]);
+    } else {
+        glass::tile(x, top, aw, TILE_H, l.lit);
+        if hover && !l.lit && !l.dim {
+            glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 1.0, 1.0, 0.07]);
+        }
+    }
+    let fade = if l.dim { 0.45 } else { 1.0 };
+    let faded = |c: [f32; 4]| [c[0], c[1], c[2], c[3] * fade];
+    // the key, and a power-up's picture by it
+    let kw = if l.key.is_empty() { 0.0 } else { (glass::text_w(w.stat_font, l.key) + 12.0).max(22.0) };
+    let iw = if l.icon.is_some() { 22.0 } else { 0.0 };
+    let gap = if kw > 0.0 && iw > 0.0 { 4.0 } else { 0.0 };
+    let mut kx = x + (aw - kw - iw - gap) / 2.0;
+    if let Some(p) = l.icon {
+        let sh = w.view.h as f64;
+        gfx::texture(p.image()).draw(kx, sh - top - 10.0 - 22.0, [1.0, 1.0, 1.0, fade], 22.0 / 32.0);
+        kx += iw + gap;
+    }
+    if kw > 0.0 {
+        glass::keycap(w.stat_font, kx, top + 10.0, l.key);
+    }
+    let lc = if l.gold { [1.0, 0.91, 0.68, 1.0] } else { glass::TEXT };
+    glass::text(w.stat_font, x + (aw - glass::text_w(w.stat_font, l.label)) / 2.0, top + 38.0, l.label, faded(lc));
+    if !l.sub.is_empty() {
+        let small = w.stat_font.with_size(13);
+        let sc = if l.gold { [0.91, 0.79, 0.48, 1.0] } else { glass::DIM };
+        glass::text(small, x + (aw - glass::text_w(small, &l.sub)) / 2.0, top + 60.0, &l.sub, faded(sc));
+    }
+    if let Some(b) = &l.badge {
+        let small = w.stat_font.with_size(13);
+        let bw = glass::text_w(small, b) + 12.0;
+        glass::fill(x + aw - bw - 4.0, top + 4.0, bw, 18.0, 9.0, [0.047, 0.086, 0.172, 0.88]);
+        glass::text(small, x + aw - bw + 2.0, top + 5.0, b, glass::TEXT);
     }
 }
 
 /// Draw the bar (ui mode).
 pub fn draw_panel(w: &World) {
     let Some(b) = bar(w) else { return };
+    if let Some(hi) = b.hall {
+        draw_hall_panel(w, &b, hi);
+        return;
+    }
     let mouse = gfx::mouse_pos();
     glass::panel(b.x, b.top, b.w, b.h);
     let top = b.top + PAD;
@@ -188,7 +474,7 @@ pub fn draw_panel(w: &World) {
         glass::fill(x + PORTRAIT_W - cw - 4.0, top + TILE_H - 26.0, cw, 22.0, 11.0, [0.047, 0.086, 0.172, 0.88]);
         glass::text(w.stat_font, x + PORTRAIT_W - cw + 3.0, top + TILE_H - 25.0, &count, glass::TEXT);
     }
-    // what is selected, and how warm they are
+    // what is selected, how warm they are, and their power-ups
     let (workers, snowballers) = selected_counts(w);
     let plural = |n: usize, one: &str| format!("{} {}{}", n, one, if n == 1 { "" } else { "s" });
     let title = match (workers, snowballers) {
@@ -199,42 +485,119 @@ pub fn draw_panel(w: &World) {
     let ix = b.x + b.info_x;
     glass::text(w.chat_font, ix, top + 10.0, &title, glass::TEXT);
     glass::text(w.stat_font, ix, top + 42.0, "Warmth", glass::DIM);
+    carried_row(w, ix + glass::text_w(w.stat_font, "Warmth") + 12.0, top + 42.0, true);
     let (warm, max) = w.selected.iter().fold((0.0, 0.0), |(a, m), &u| (a + w.units[u].warmth.max(0) as f64, m + w.units[u].max_warmth.max(1) as f64));
     let f = if max > 0.0 { warm / max } else { 0.0 };
     let c = if f > 0.5 { [0.34, 0.84, 0.55, 1.0] } else if f > 0.25 { [1.0, 0.75, 0.3, 1.0] } else { [1.0, 0.4, 0.3, 1.0] };
-    glass::bar(ix, top + 66.0, INFO_W, 8.0, f, c);
+    glass::bar(ix, top + 66.0, b.info_w, 8.0, f, c);
     gfx::fill_screen_rect(crate::sdl::Rect::new((b.x + b.divider_x) as i32, top as i32, 1, TILE_H as i32), (160, 205, 255, 64));
     // what they can do
     for &(ax, aw, a) in &b.actions {
         let x = b.x + ax;
-        let lit = matches!(
-            (a, w.wall_mode),
-            (PanelClick::SnowWall, Some(crate::wall::WallMode::Build)) | (PanelClick::IceWall, Some(crate::wall::WallMode::Ice)) | (PanelClick::TakeDown, Some(crate::wall::WallMode::Dismantle)) | (PanelClick::Tower, Some(crate::wall::WallMode::Tower))
-        ) || (a == PanelClick::Formation && crate::formation::selected_on(w));
         let hover = glass::hit(mouse, x, top, aw, TILE_H);
-        if a == PanelClick::SwitchClass {
-            glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 0.79, 0.3, if hover { 0.24 } else { 0.14 }]);
-            glass::outline(x, top, aw, TILE_H, 10.0, [1.0, 0.79, 0.3, 0.6]);
-        } else {
-            glass::tile(x, top, aw, TILE_H, lit);
-            if hover && !lit {
-                glass::fill(x, top, aw, TILE_H, 10.0, [1.0, 1.0, 1.0, 0.07]);
+        draw_action(w, x, top, aw, &look(w, a, None), hover);
+    }
+}
+
+/// What a hall is doing: a line, and a bar (how far, its colour).
+fn hall_status(w: &World, hi: usize) -> (String, Option<(f64, [f32; 4])>) {
+    let h = &w.halls[hi];
+    if !h.built() {
+        let n = (0..w.units.len()).filter(|&u| w.units[u].build_hall == Some(hi) && w.units[u].state == State::Gathering).count();
+        let who = if n == 0 { "send workers to build it".to_string() } else { format!("{} at it", n) };
+        let pct = h.work as u64 * 100 / BUILD_MS as u64;
+        return (format!("Being built: {}%, {}", pct, who), Some((h.work as f64 / BUILD_MS as f64, [0.95, 0.97, 1.0, 1.0])));
+    }
+    match h.kind {
+        HallKind::TrainingCamp => {
+            if h.queue > 0 {
+                let frac = crate::hall::train_progress(w, h);
+                let left = ((1.0 - frac) * crate::camp::TRAIN_MS as f64 / 1000.0).ceil() as u32;
+                (format!("Training {}: next in {} s", h.queue, left), Some((frac, [1.0, 0.85, 0.35, 1.0])))
+            } else if h.waiting {
+                (format!("Waiting for fish ({} each)", crate::camp::TRAIN_FISH), None)
+            } else {
+                (format!("Idle: Q trains a snowballer ({} fish)", crate::camp::TRAIN_FISH), None)
             }
         }
-        let (key, label, mut sub) = action_text(a);
-        if a == PanelClick::Formation {
-            sub = if lit { "on".into() } else { "off".into() };
-        }
-        let kw = glass::text_w(w.stat_font, key) + 12.0;
-        glass::keycap(w.stat_font, x + (aw - kw.max(22.0)) / 2.0, top + 10.0, key);
-        let lc = if a == PanelClick::SwitchClass { [1.0, 0.91, 0.68, 1.0] } else { glass::TEXT };
-        glass::text(w.stat_font, x + (aw - glass::text_w(w.stat_font, label)) / 2.0, top + 38.0, label, lc);
-        if !sub.is_empty() {
-            let small = w.stat_font.with_size(13);
-            let sc = if a == PanelClick::SwitchClass { [0.91, 0.79, 0.48, 1.0] } else { glass::DIM };
-            glass::text(small, x + (aw - glass::text_w(small, &sub)) / 2.0, top + 60.0, &sub, sc);
+        HallKind::School => {
+            let (n, frac) = crate::hall::in_class(w, hi);
+            let going = (0..w.units.len()).filter(|&u| w.units[u].trip.is_some() && w.units[u].in_hall.is_none() && w.igloo_player(u) == w.me).count();
+            if n > 0 {
+                let more = if going > 0 { format!(", {} coming", going) } else { String::new() };
+                (format!("In class: {}{}", n, more), Some((frac, [0.5, 0.82, 1.0, 1.0])))
+            } else if going > 0 {
+                (format!("{} on the way here", going), None)
+            } else {
+                ("Select snowballers: Q / E / R".to_string(), None)
+            }
         }
     }
+}
+
+/// A school's or training camp's panel (ui mode).
+fn draw_hall_panel(w: &World, b: &Bar, hi: usize) {
+    let mouse = gfx::mouse_pos();
+    glass::panel(b.x, b.top, b.w, b.h);
+    let top = b.top + PAD;
+    let sh = w.view.h as f64;
+    let h = &w.halls[hi];
+    // its picture (click: look at it)
+    let px = b.x + PAD;
+    glass::fill(px, top, HALL_PORTRAIT_W, TILE_H, 10.0, [0.84, 0.87, 0.92, 1.0]);
+    let hover = glass::hit(mouse, px, top, HALL_PORTRAIT_W, TILE_H);
+    let edge = [0.5, 0.82, 1.0, if hover { 1.0 } else { 0.7 }];
+    glass::outline(px, top, HALL_PORTRAIT_W, TILE_H, 10.0, edge);
+    glass::outline(px + 1.0, top + 1.0, HALL_PORTRAIT_W - 2.0, TILE_H - 2.0, 9.0, edge);
+    let s = 0.74;
+    let (dx, dtop) = (px + (HALL_PORTRAIT_W - 128.0 * s) / 2.0, top + (TILE_H - 128.0 * s) / 2.0 - 3.0);
+    h.kind.tex(w, h.built()).draw(dx, sh - dtop - 128.0 * s, [1.0; 4], s);
+    // what it is doing
+    let ix = b.x + b.info_x;
+    glass::text(w.chat_font, ix, top + 10.0, h.kind.name(), glass::TEXT);
+    let (line, bar) = hall_status(w, hi);
+    glass::text(w.stat_font, ix, top + 42.0, &line, glass::DIM);
+    if let Some((frac, c)) = bar {
+        glass::bar(ix, top + 66.0, b.info_w, 8.0, frac, c);
+    }
+    if !b.actions.is_empty() {
+        gfx::fill_screen_rect(crate::sdl::Rect::new((b.x + b.divider_x) as i32, top as i32, 1, TILE_H as i32), (160, 205, 255, 64));
+    }
+    for &(ax, aw, a) in &b.actions {
+        let x = b.x + ax;
+        let hover = glass::hit(mouse, x, top, aw, TILE_H) && !matches!(a, PanelClick::Lesson(_));
+        draw_action(w, x, top, aw, &look(w, a, Some(hi)), hover);
+    }
+}
+
+/// A school or training camp clicked on: how to use it (top middle, like
+/// planning walls).
+pub fn draw_hall_hint(w: &World) {
+    if w.wall_mode.is_some() || !w.selected.is_empty() {
+        return;
+    }
+    let Some(hi) = crate::hall::shown(w) else { return };
+    let h = &w.halls[hi];
+    let (text, sub) = match (h.built(), h.kind) {
+        (false, k) => (format!("{}: being built ({} s of work for one worker; more workers build faster)", k.name(), crate::hall::BUILD_MS / 1000), "Esc: done".to_string()),
+        (true, HallKind::TrainingCamp) => (
+            format!("Training camp: Q trains a snowballer ({} fish, {} s; Shift+Q: {})   Right-click the map: where they go", crate::camp::TRAIN_FISH, crate::camp::TRAIN_MS / 1000, crate::camp::BATCH),
+            "R: repeat while the fish lasts   E: fetch a power-up from a school first   Del: cancel one   Esc: done".to_string(),
+        ),
+        (true, HallKind::School) => {
+            let list: Vec<String> = crate::school::POWERS.iter().map(|&p| format!("{}: {} ({} fish)", crate::school::key(p), p.label().to_lowercase(), crate::school::price(p))).collect();
+            (format!("School: select snowballers, then   {}", list.join("   ")), format!("They go in by its back door for {} s, come out with it and go back to their post   Esc: done", crate::school::LESSON_MS / 1000))
+        }
+    };
+    let vw = w.view.w as f64;
+    let font = w.stat_font;
+    let (tw, sw, th) = (glass::text_w(font, &text), glass::text_w(font, &sub), glass::text_h(font, &text));
+    let bw = tw.max(sw) + 32.0;
+    let bh = th * 2.0 + 26.0;
+    let (x, top) = ((vw - bw) / 2.0, MARGIN + 44.0 + 10.0);
+    glass::panel(x, top, bw, bh);
+    glass::text(font, (vw - tw) / 2.0, top + 10.0, &text, glass::TEXT);
+    glass::text(font, (vw - sw) / 2.0, top + 14.0 + th, &sub, glass::DIM);
 }
 
 /// Planning walls: what to do (top middle, under the power-up countdown).
@@ -248,11 +611,12 @@ pub fn draw_wall_mode(w: &World) {
         (WallMode::Ice, _) => format!("Ice upgrade: drag over finished snow wall (1 ice for every {} tiles, {} s of work a tile)", ICE_TILES, UPGRADE_MS / 1000),
         (WallMode::Dismantle, _) => format!("Take down: drag over wall tiles ({} s of work a tile from behind, {} times that from the front)", DISMANTLE_MS / 1000, FRONT_FACTOR),
         (WallMode::Tower, _) => format!("Tower: click where it goes ({}; {} s of work for one worker, more workers build faster; then send 1 to {} snowballers up it)", crate::tower::cost_text(), crate::tower::BUILD_MS / 1000, crate::tower::MAX_INSIDE),
+        (WallMode::Hall(k), _) => format!("{}: click where it goes ({}; {} s of work for one worker, more workers build faster)", k.name(), crate::hall::cost_text(k), crate::hall::BUILD_MS / 1000),
     };
     let sub = match (mode, fixed) {
         (WallMode::Build, false) => "Shift: keep placing   Right click / Esc: stop",
         (WallMode::Build, true) => "Right click / Esc: draw it again",
-        (WallMode::Tower, _) => "Right click / Esc: stop",
+        (WallMode::Tower | WallMode::Hall(_), _) => "Right click / Esc: stop",
         _ => "Click: one tile   Shift: keep going   Right click / Esc: stop",
     };
     let vw = w.view.w as f64;
@@ -274,6 +638,9 @@ pub fn in_panel(w: &World, pos: (i32, i32)) -> bool {
 pub fn panel_click(w: &World, pos: (i32, i32)) -> PanelClick {
     let Some(b) = bar(w) else { return PanelClick::Nothing };
     let top = b.top + PAD;
+    if b.hall.is_some() && glass::hit(pos, b.x + PAD, top, HALL_PORTRAIT_W, TILE_H) {
+        return PanelClick::LookAtHall;
+    }
     for &(px, kind, _) in &b.portraits {
         if glass::hit(pos, b.x + px, top, PORTRAIT_W, TILE_H) {
             return if kind == UnitKind::Worker { PanelClick::Workers } else { PanelClick::Snowballers };
@@ -428,10 +795,18 @@ impl Minimap {
                 dot(cx, cy, 3.0, [1.0, 1.0, 1.0, 1.0]);
             }
         }
+        // schools and training camps (a dark edge, their player's colour)
+        for h in w.halls.iter().filter(|h| h.alive) {
+            let (cx, cy) = (h.x as f64 + 1.5, h.y as f64 + 1.5);
+            let a = if h.built() { 1.0 } else { 0.5 };
+            dot(cx, cy, 7.0, [0.05, 0.05, 0.1, a]);
+            let c = w.glcolor(h.owner);
+            dot(cx, cy, 5.0, [c[0], c[1], c[2], a]);
+        }
         // penguins
         for ui in 0..w.units.len() {
             let u = &w.units[ui];
-            if u.state == State::InBuilding {
+            if u.state == State::InBuilding || u.in_hall.is_some() {
                 continue;
             }
             let c = w.glcolor(w.igloo_player(ui));

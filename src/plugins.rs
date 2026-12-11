@@ -43,7 +43,7 @@ struct Gather {
 /// always find their target.  Defense: 4 more warmth, near misses don't
 /// hurt, direct hits take 1 warmth instead of 3, and it warms up by
 /// itself (1 warmth every 5 seconds).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PowerKind {
     DoubleSnowball,
     Range,
@@ -77,7 +77,32 @@ impl PowerKind {
             _ => None,
         }
     }
-    fn image(&self) -> &'static str {
+    /// (in messages)
+    pub fn id(self) -> u8 {
+        match self {
+            PowerKind::DoubleSnowball => 0,
+            PowerKind::Range => 1,
+            PowerKind::Defense => 2,
+        }
+    }
+    pub fn from_id(s: &str) -> Option<PowerKind> {
+        match s {
+            "0" => Some(PowerKind::DoubleSnowball),
+            "1" => Some(PowerKind::Range),
+            "2" => Some(PowerKind::Defense),
+            _ => None,
+        }
+    }
+    /// What the players call it.
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerKind::DoubleSnowball => "Rapid fire",
+            PowerKind::Range => "Range",
+            PowerKind::Defense => "Defense",
+        }
+    }
+    /// Its picture (on the map, over its carrier, on buttons).
+    pub fn image(&self) -> &'static str {
         match self {
             PowerKind::DoubleSnowball => "plugins/powerup/powerup_1.png",
             PowerKind::Range => "plugins/powerup/powerup_3.png",
@@ -165,6 +190,43 @@ pub fn init(w: &mut World) -> Result<Plugins, String> {
 pub fn power_of(w: &World, ui: usize) -> Option<PowerKind> {
     let pp = w.plugins.powerup.as_ref()?;
     pp.held.get(&ui).map(|&pi| pp.powerups[pi].kind)
+}
+
+/// The power-up this penguin carries, as everybody sees it (by the
+/// picture over it: a player's game knows no more).
+pub fn carried(w: &World, ui: usize) -> Option<PowerKind> {
+    let u = &w.units[ui];
+    ALL_POWERS.into_iter().find(|k| u.emblems.iter().any(|e| e.image_name == k.image()))
+}
+
+/// (host) A school gives this snowballer a power-up: a new one of this
+/// kind.  One it already carries of another kind is put down at `drop_at`
+/// (anybody's to pick up; it melts at the next drop like the rest).
+/// Works on maps without power-ups too (nothing is ever dropped there).
+pub fn grant(w: &mut World, ui: usize, kind: PowerKind, drop_at: (i32, i32)) {
+    let mut pp = w.plugins.powerup.take().unwrap_or_default();
+    if let Some(&pi) = pp.held.get(&ui) {
+        if pp.powerups[pi].kind == kind {
+            w.plugins.powerup = Some(pp);
+            return;
+        }
+        detach(w, &mut pp, pi);
+        let spot = free_spot_near(w, &pp, drop_at);
+        put_down(w, &mut pp, pi, spot);
+    }
+    // (one nobody has any more, or a new one)
+    let pi = match (0..pp.powerups.len()).find(|&i| !pp.powerups[i].on_ground && pp.powerups[i].penguin.is_none()) {
+        Some(i) => i,
+        None => {
+            pp.powerups.push(Powerup { kind, position: drop_at, dmo: usize::MAX, penguin: None, on_ground: false });
+            pp.powerups.len() - 1
+        }
+    };
+    pp.powerups[pi].kind = kind;
+    let by = w.igloo_player(ui);
+    crate::stats::add(w, by, |s| s.powerups += 1);
+    attach(w, &mut pp, pi, ui);
+    w.plugins.powerup = Some(pp);
 }
 
 /// Where power-ups lie on the map (to be picked up).
@@ -369,7 +431,7 @@ pub fn request_switch(w: &mut World, ids: &[usize]) {
 
 /// Host: a control message from the player `from`.
 pub fn host_control(w: &mut World, msg: &str, from: Option<Pid>) {
-    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) || crate::tower::host_message(w, msg, from) || crate::formation::host_message(w, msg, from) {
+    if crate::alliance::host_message(w, msg, from) || crate::wall::host_message(w, msg, from) || crate::tower::host_message(w, msg, from) || crate::hall::host_message(w, msg, from) || crate::school::host_message(w, msg, from) || crate::camp::host_message(w, msg, from) || crate::formation::host_message(w, msg, from) {
         return;
     }
     if let Some(rest) = msg.strip_prefix(SWITCH_PREFIX) {
@@ -382,7 +444,7 @@ pub fn host_control(w: &mut World, msg: &str, from: Option<Pid>) {
 
 /// A player's game heard a control message from the host.
 pub fn client_control(w: &mut World, msg: &str) {
-    if crate::alliance::client_message(w, msg) || crate::wall::client_message(w, msg) || crate::tower::client_message(w, msg) || crate::stats::client_message(w, msg) || crate::ai::client_message(w, msg) {
+    if crate::alliance::client_message(w, msg) || crate::wall::client_message(w, msg) || crate::tower::client_message(w, msg) || crate::hall::client_message(w, msg) || crate::school::client_message(w, msg) || crate::camp::client_message(w, msg) || crate::stats::client_message(w, msg) || crate::ai::client_message(w, msg) {
         return;
     }
     if let Some(rest) = msg.strip_prefix(KIND_PREFIX) {
@@ -456,7 +518,7 @@ fn drop_new(w: &mut World, pp: &mut PowerupPlugin) {
 /// Can a power-up lie here?
 fn spot_ok(w: &World, pp: &PowerupPlugin, pos: (i32, i32)) -> bool {
     match w.tile(pos.0, pos.1) {
-        Some(t) => t.resource.is_none() && t.building.is_none() && t.tower.is_none() && !pp.unheld.contains_key(&pos),
+        Some(t) => t.resource.is_none() && t.building.is_none() && t.tower.is_none() && t.hall.is_none() && !pp.unheld.contains_key(&pos),
         None => false,
     }
 }

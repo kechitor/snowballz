@@ -107,12 +107,19 @@ animations and materials). BLENDS_DIR is the folder with those files;
 `crystalempty.blend`, `snowballerfrozen.blend`, `smallcrystalrush.blend` and
 `whiteforest.blend` are made there from the originals when missing.
 
-* The penguin sprite sheets, trees, ice pinnacles, igloo, towers, crystals, frozen
-  penguins (with their outfits in the team colour), markers and snow walls,
-  at 4 times the old size; the fish holes, which have no Blender files, are
-  painted pictures (`tools/sprites/painted/`):
+* The penguin sprite sheets, trees, ice pinnacles, igloo, towers, schools and
+  training camps, crystals, frozen penguins (with their outfits in the team
+  colour), markers and snow walls, at 4 times the old size; the fish holes,
+  which have no Blender files, are painted pictures (`tools/sprites/painted/`):
 
       python3 tools/sprites/make_sprites.py BLENDS_DIR path/to/blender-2.79
+
+  After the school's or training camp's construction pictures change, measure
+  where their builders stand (as close as a penguin gets without overlapping
+  the half-built walls) and paste the arrays it prints into `src/hall.rs`
+  (`--show out.png` draws them):
+
+      python3 tools/sprites/measure_halls.py
 
 * The full screen backgrounds (menu, loading, winner, loser), wide enough
   for 21:9, and the maps' pictures, into the map files:
@@ -207,6 +214,21 @@ snowballers go up it; `=take`: then 3 enemy snowballers go up and fight
 them on the deck, `=demo`: the same with my other snowballers sent away,
 `=fail`: just 1 goes up, `=down`: mine come down), `SNOWBALLZ_TOWER_LOG=1` (towers taken, invaders
 thrown out),
+`SNOWBALLZ_HALL_TEST=1` (my workers put up a school and a training camp by my
+igloo; how far they are every second; use it with `SNOWBALLZ_NO_COUNTDOWN=1`;
+`=play`: then the camp trains snowballers that fetch a power-up and go to a
+rally point, my snowballers buy power-ups, a trip is called off and refunded,
+Repeat and Cancel are tried, and the camp's panel shows
+(`SNOWBALLZ_HALL_SHOW=school`: the school's); `=online` on a host and a
+player: the host builds them for every human player and the player's game
+uses them through its requests; `=capture`: a computer player takes the igloo
+my school and camp stand by, then I take it back; `SNOWBALLZ_HALL_ZOOM=<zoom>`
+looks closer),
+`SNOWBALLZ_AI_RICH=1` (every igloo gets 100 fish, 100 snow and 60 ice at the
+start: the computer players' buildings come within a couple of minutes),
+`SNOWBALLZ_RAID_TEST=1` (with `SNOWBALLZ_AUTOPLAY=1`: an enemy tower by my
+igloo with one of theirs up it, which my computer player should take; `=walls`:
+an enemy wall below my igloo, which it should take down),
 `SNOWBALLZ_THROW_LOG=1`, `SNOWBALLZ_SIEGE_LOG=1` (each
 change of an igloo's invasion: the penguins inside per team, the team in
 the lead, the takeover's progress; and how it ended).

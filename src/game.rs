@@ -63,6 +63,9 @@ pub struct Hooks {
     pub wall_test_done: bool,
     /// (host) end each match after this many milliseconds, like End match
     pub end_after: Option<u32>,
+    /// (host) SNOWBALLZ_AI_RICH=1: every igloo gets fish, snow and ice at
+    /// the start (the computer players' buildings sooner, for tests)
+    pub rich_done: bool,
 }
 
 impl Hooks {
@@ -90,6 +93,7 @@ impl Hooks {
             give_power: std::env::var("SNOWBALLZ_GIVE_POWER").ok(),
             wall_test_done: false,
             end_after: num("SNOWBALLZ_END_AFTER"),
+            rich_done: false,
         }
     }
 }
@@ -942,6 +946,38 @@ impl Game {
                 crate::tower::test(w, elapsed);
             }
         }
+        if std::env::var("SNOWBALLZ_AI_RICH").is_ok() && self.is_server() && !self.hooks.rich_done {
+            // test hook: plenty of everything in every igloo
+            self.hooks.rich_done = true;
+            if let Some(w) = self.world.as_mut() {
+                for b in 0..w.buildings.len() {
+                    if w.buildings[b].player.is_some() {
+                        w.add_storage(b, ResKind::Fish, 100);
+                        w.add_storage(b, ResKind::Snow, 100);
+                        w.add_storage(b, ResKind::Ice, 60);
+                    }
+                }
+            }
+        }
+        if std::env::var("SNOWBALLZ_RAID_TEST").is_ok() && self.is_server() {
+            // test hook: an enemy tower by my igloo (my computer player
+            // should take it)
+            if let Some(w) = self.world.as_mut() {
+                crate::ai::raid_test(w, elapsed);
+            }
+        }
+        if std::env::var("SNOWBALLZ_HALL_TEST").is_ok() {
+            // test hook: a school and a training camp put up by my igloo
+            // (and, =online, by every player's; their games use them)
+            let server = self.is_server();
+            if let Some(w) = self.world.as_mut() {
+                if server {
+                    crate::hall::test(w, elapsed);
+                } else {
+                    crate::hall::client_test(w, elapsed);
+                }
+            }
+        }
         if std::env::var("SNOWBALLZ_HUNT_TEST").is_ok() && self.is_server() {
             // test hook: my snowballers sent after the nearest enemy penguin
             if let Some(w) = self.world.as_mut() {
@@ -1020,6 +1056,8 @@ impl Game {
         crate::alliance::tick(w);
         crate::wall::tick(w);
         crate::tower::tick(w);
+        crate::hall::tick(w);
+        crate::school::tick(w);
         // (each computer player thinks at its level's pace: see ai::run)
         if now > s.last_ai_tick.wrapping_add(250) {
             s.last_ai_tick = now;
@@ -1787,6 +1825,8 @@ fn send_match_state(w: &mut World, c: ConnId, player: Option<Pid>) {
     crate::alliance::send_state_to(w, c);
     crate::wall::send_state_to(w, c);
     crate::tower::send_state_to(w, c);
+    crate::hall::send_state_to(w, c);
+    crate::school::send_state_to(w, c);
     crate::ai::send_levels_to(w, c);
     // (a match that already runs: straight in)
     if w.started {
@@ -1859,8 +1899,12 @@ fn client_message(w: &mut World, m: Msg) {
         }
         Msg::UnitSnapshot { unit_id, x, y, dir_x, dir_y, state_id, holding_id, warmth, igloo, snowballer, snowballs } => {
             let ui = unit_id as usize;
+            let kind = if snowballer { UnitKind::Snowballer } else { UnitKind::Worker };
+            // (one the match made after it started: a training camp's)
+            if ui >= w.units.len() {
+                crate::camp::make_unit(w, ui, kind, (x as i32, y as i32), igloo as usize);
+            }
             if ui < w.units.len() && w.tile_index(x as i32, y as i32).is_some() && (igloo as usize) < w.buildings.len() {
-                let kind = if snowballer { UnitKind::Snowballer } else { UnitKind::Worker };
                 let snap = unit::Snapshot {
                     pos: (x as i32, y as i32),
                     dir: (dir_x as i32, dir_y as i32),

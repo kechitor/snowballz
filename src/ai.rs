@@ -2,9 +2,16 @@
 //! personality, guarding, gathering, and some trash talk; and on top of
 //! that (smarts below): a difficulty of their own, a strategy that follows
 //! the situation (build up, attack, defend), defending their igloos,
-//! picking up power-ups, changing penguins' classes and building walls.
+//! picking up power-ups, changing penguins' classes and building walls;
+//! and (Normal and Hard, `buildings` below) everything else a player can
+//! do: a training camp, a school and towers built by their igloos (the snow
+//! and ice fetched for them), snowballers trained and sent to school for
+//! power-ups, their towers manned, enemy towers climbed and fought for,
+//! attacks in formation, and enemy walls by their igloos taken down.
 
 use crate::alliance;
+use crate::hall::HallKind;
+use crate::plugins::PowerKind;
 use crate::unit;
 use crate::world::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,12 +46,22 @@ pub struct Ai {
     runners: BTreeMap<usize, (i32, i32)>,
     /// snowballers sent home to defend
     defenders: BTreeSet<usize>,
+    /// snowballers sent up its towers, or up an enemy's to take it
+    tower_guards: BTreeSet<usize>,
+    /// when it may put up its next building, take enemy walls down, buy
+    /// power-ups (game time)
+    next_build: u32,
+    next_clear: u32,
+    next_shop: u32,
+    /// (per `Project`) no room for it until then: the next one first
+    no_room_until: [u32; 3],
 }
 
 /// How well a computer player plays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AiLevel {
-    /// slow to act, poor aim, no power-ups, class changes or walls
+    /// slow to act, poor aim, no power-ups, class changes, walls or other
+    /// buildings
     Easy,
     #[default]
     Normal,
@@ -363,12 +380,29 @@ fn attack(w: &mut World, ai: &mut Ai, ri: usize) {
         if selected.len() >= max {
             break;
         }
-        if !ai.attacking.contains(&u) && !ai.defenders.contains(&u) && !ai.runners.contains_key(&u) && w.units[u].warmth > 4 {
+        if !ai.attacking.contains(&u) && !ai.defenders.contains(&u) && !ai.runners.contains_key(&u) && w.units[u].warmth > 4 && !busy_elsewhere(w, ai, u) {
             selected.push(u);
         }
     }
+    // (Normal and Hard: a wave of three or more goes in formation, defense
+    // carriers in front, to a place in front of the igloo; the takeover
+    // below sends them in from there)
+    let level = level_of(w, Some(ai.pid));
+    let stage = if level != AiLevel::Easy && selected.len() >= 3 { target.and_then(|t| stage_spot(w, ai.pid, t)) } else { None };
+    if let Some(stage) = stage {
+        for &u in &selected {
+            w.units[u].formation = true;
+        }
+        crate::formation::order(w, &selected, stage, false);
+        if crate::unit::throw_log() {
+            println!("AI t={} {} attacks {} with {} in formation from {:?}", secs(w), w.player_name(ai.pid), w.player_name(enemy), selected.len(), stage);
+        }
+    } else {
+        for &u in &selected {
+            w.units[u].target_pos = target;
+        }
+    }
     for u in selected {
-        w.units[u].target_pos = target;
         ai.attacking.insert(u);
     }
     if ai.warring.insert(enemy) {
@@ -623,7 +657,12 @@ pub fn run(w: &mut World, pid: Pid) {
     if level != AiLevel::Easy {
         powerups(w, &mut ai, level);
         switch_classes(w, &mut ai, level);
-        walls(w, &mut ai, level);
+        buildings(w, &mut ai, level);
+        man_towers(w, &mut ai, level);
+        raid_towers(w, &mut ai, level);
+        train(w, &mut ai, level);
+        shop(w, &mut ai, level);
+        clear_walls(w, &mut ai, level);
     }
     put(w, pid, ai);
 }
@@ -649,6 +688,8 @@ fn refresh_units(w: &mut World, ai: &mut Ai) {
     ai.guarding.retain(|u| snow.contains(u));
     ai.defenders.retain(|u| snow.contains(u));
     ai.runners.retain(|u, _| snow.contains(u));
+    // (guards that came down, frozen or cold, are free again)
+    ai.tower_guards.retain(|&u| snow.contains(&u) && (w.units[u].tower.is_some() || w.units[u].go_tower.is_some()));
     ai.units = snow.difference(&ai.guarding).copied().collect();
     // new workers (a class change) go gathering
     let gather = w.ai_cfg.gather.unwrap_or(ResKind::Fish);
@@ -692,7 +733,11 @@ fn choose_mode(w: &mut World, ai: &mut Ai, level: AiLevel) {
     // (a strategy holds a while, and attacks go on until clearly too weak)
     let now = w.now();
     let settled = now.wrapping_sub(ai.mode_since) >= 15_000;
-    let strong = mine >= 5.0 && mine >= strongest * level.attack_ratio();
+    // (building up a long time, it grows impatient: armies that grow alike,
+    // trained at their camps, would otherwise wait for each other for ever)
+    let building_min = if ai.mode == Mode::Build { now.wrapping_sub(ai.mode_since) as f64 / 60_000.0 } else { 0.0 };
+    let ratio = level.attack_ratio() * (1.0 - 0.1 * building_min.min(3.0));
+    let strong = mine >= 5.0 && mine >= strongest * ratio;
     let still_strong = mine >= 4.0 && mine >= strongest * level.attack_ratio() * 0.75;
     let mode = if threatened || (ai.mode == Mode::Defend && still_threat) {
         Mode::Defend
@@ -747,7 +792,7 @@ fn defend(w: &mut World, ai: &mut Ai, level: AiLevel) {
             .units
             .iter()
             .copied()
-            .filter(|u| !ai.defenders.contains(u) && w.units[*u].warmth >= 4)
+            .filter(|u| !ai.defenders.contains(u) && w.units[*u].warmth >= 4 && !busy_elsewhere(w, ai, *u))
             .filter(|u| level == AiLevel::Hard || !ai.attacking.contains(u) || jeopardy)
             .map(|u| ((w.units[u].x - door.0).abs().max((w.units[u].y - door.1).abs()), u))
             .collect();
@@ -794,7 +839,7 @@ fn powerups(w: &mut World, ai: &mut Ai, level: AiLevel) {
             .units
             .iter()
             .copied()
-            .filter(|u| !ai.runners.contains_key(u) && !ai.defenders.contains(u) && w.units[*u].warmth >= 5 && crate::plugins::power_of(w, *u).is_none())
+            .filter(|u| !ai.runners.contains_key(u) && !ai.defenders.contains(u) && w.units[*u].warmth >= 5 && crate::plugins::power_of(w, *u).is_none() && !busy_elsewhere(w, ai, *u))
             .filter(|u| !matches!(w.units[*u].state, State::InBuilding | State::Entering | State::Frozen))
             .map(|u| ((w.units[u].x - p.0).abs().max((w.units[u].y - p.1).abs()), u))
             .filter(|&(d, _)| d <= reach)
@@ -835,13 +880,13 @@ fn switch_classes(w: &mut World, ai: &mut Ai, level: AiLevel) {
     let mut ids: Vec<usize> = Vec::new();
     if share < want - 0.12 {
         // more snowballers: workers not carrying anything, near home
-        ids = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none() && w.units[u].build_wall.is_none() && w.units[u].warmth >= 3).take(n).collect();
+        ids = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none() && !building(w, u) && w.units[u].warmth >= 3).take(n).collect();
     } else if share > want + 0.15 && ai.mode == Mode::Build {
         ids = ai
             .units
             .iter()
             .copied()
-            .filter(|u| !ai.attacking.contains(u) && !ai.defenders.contains(u) && !ai.runners.contains_key(u) && crate::plugins::power_of(w, *u).is_none() && w.units[*u].warmth >= 3)
+            .filter(|u| !ai.attacking.contains(u) && !ai.defenders.contains(u) && !ai.runners.contains_key(u) && crate::plugins::power_of(w, *u).is_none() && w.units[*u].warmth >= 3 && !busy_elsewhere(w, ai, *u))
             .take(n)
             .collect();
     }
@@ -858,13 +903,15 @@ fn switch_classes(w: &mut World, ai: &mut Ai, level: AiLevel) {
 }
 
 /// Workers at the snow mounds while walls are to be built and there isn't
-/// snow for two pieces (Normal: one, Hard: two); back to their usual
-/// gathering once there is snow for four, or no more walls are wanted.
-fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool) {
+/// snow for two pieces, or the next building needs snow (Normal: one, Hard:
+/// two); back to their usual gathering once there is snow for four pieces
+/// and the building, or nothing needs any.
+fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool, extra: usize) {
     let pid = ai.pid;
     let have = crate::wall::snow_tiles(w, pid);
     let diggers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].going_for == Some(ResKind::Snow)).collect();
-    if !want_walls || have >= 4 * crate::wall::PIECE_TILES {
+    let (lo, hi) = if want_walls { (2 * crate::wall::PIECE_TILES + extra, 4 * crate::wall::PIECE_TILES + extra) } else { (extra, extra) };
+    if lo == 0 || have >= hi {
         let usual = w.ai_cfg.gather.unwrap_or(ResKind::Fish);
         for u in diggers {
             w.units[u].going_for = Some(usual);
@@ -872,13 +919,14 @@ fn snow_diggers(w: &mut World, ai: &Ai, level: AiLevel, want_walls: bool) {
         }
         return;
     }
-    let max = if level == AiLevel::Hard { 2 } else { 1 };
-    if have >= 2 * crate::wall::PIECE_TILES || diggers.len() >= max || !w.resources.iter().any(|r| r.kind == ResKind::Snow) {
+    // (more of them for a building)
+    let max = if level == AiLevel::Hard { 2 } else { 1 } + (extra > 0) as usize;
+    if have >= lo || diggers.len() >= max || !w.resources.iter().any(|r| r.kind == ResKind::Snow) {
         return;
     }
     let free = ai.workers.iter().copied().find(|&u| {
         let un = &w.units[u];
-        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && !building(w, u) && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
     });
     if let Some(u) = free {
         let un = &mut w.units[u];
@@ -930,13 +978,13 @@ fn best_ice(w: &World, pid: Pid) -> Option<ResKind> {
         .map(|x| x.1)
 }
 
-/// Workers fetching ice while walls it built wait for an ice upgrade and
-/// it has too little ice for them (Normal: one, Hard: two); from blocks or
-/// a mound, whichever is quicker (blocks used up: the mound); back to their
-/// usual gathering once there is ice for all of them.
-fn ice_diggers(w: &mut World, ai: &Ai, level: AiLevel) {
+/// Workers fetching ice while walls it built wait for an ice upgrade, or
+/// the next building needs ice, and it has too little (Normal: one, Hard:
+/// two); from blocks or a mound, whichever is quicker (blocks used up: the
+/// mound); back to their usual gathering once there is ice for all of it.
+fn ice_diggers(w: &mut World, ai: &Ai, level: AiLevel, extra: i32) {
     let pid = ai.pid;
-    let need = crate::wall::ice_cost(own_upgradable(w, pid).len());
+    let need = crate::wall::ice_cost(own_upgradable(w, pid).len()) + extra;
     let have = crate::wall::ice_of(w, pid);
     let diggers: Vec<usize> = ai.workers.iter().copied().filter(|&u| is_ice(w.units[u].going_for)).collect();
     let best = best_ice(w, pid);
@@ -957,14 +1005,15 @@ fn ice_diggers(w: &mut World, ai: &Ai, level: AiLevel) {
             w.units[u].target_resource = None;
         }
     }
-    let max = if level == AiLevel::Hard { 2 } else { 1 };
+    // (more of them for a building)
+    let max = if level == AiLevel::Hard { 2 } else { 1 } + (extra > 0) as usize;
     // (no more than the ice still missing needs)
     if diggers.len() >= max.min((need - have).max(0) as usize) {
         return;
     }
     let free = ai.workers.iter().copied().find(|&u| {
         let un = &w.units[u];
-        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && un.build_wall.is_none() && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+        !is_ice(un.going_for) && un.going_for != Some(ResKind::Snow) && !building(w, u) && un.holding.is_none() && un.warmth >= 4 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
     });
     if let Some(u) = free {
         let un = &mut w.units[u];
@@ -982,17 +1031,18 @@ fn ice_diggers(w: &mut World, ai: &Ai, level: AiLevel) {
 
 /// A wall piece between home and the nearest enemy, its front facing them
 /// (Normal: one, Hard: up to three), and ice upgrades on them when it has
-/// the ice (fetched by `ice_diggers`).
-fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
+/// the ice (fetched by `ice_diggers`); the snow and ice the next building
+/// needs (`extra_snow`, `extra_ice`) are left for it.
+fn walls(w: &mut World, ai: &mut Ai, level: AiLevel, extra_snow: usize, extra_ice: i32) {
     let now = w.now();
     let pid = ai.pid;
     let max = if level == AiLevel::Hard { 3 } else { 1 };
     // (ice upgrades on the walls it built, as far as its ice goes)
-    let have = crate::wall::ice_of(w, pid).max(0) as usize;
+    let have = (crate::wall::ice_of(w, pid) - extra_ice).max(0) as usize;
     if have > 0 {
         let walls: Vec<usize> = own_upgradable(w, pid).into_iter().take(have * crate::wall::ICE_TILES).collect();
         let n = if level == AiLevel::Hard { 2 } else { 1 };
-        let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none() && w.units[u].build_wall.is_none() && !is_ice(w.units[u].going_for)).take(n).collect();
+        let workers: Vec<usize> = ai.workers.iter().copied().filter(|&u| w.units[u].holding.is_none() && !building(w, u) && !is_ice(w.units[u].going_for)).take(n).collect();
         if !walls.is_empty() && !workers.is_empty() {
             let (started, _) = crate::wall::upgrade(w, Some(pid), &walls, &workers);
             if started > 0 && crate::unit::throw_log() {
@@ -1000,13 +1050,14 @@ fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
             }
         }
     }
-    snow_diggers(w, ai, level, ai.walls_planned < max);
-    ice_diggers(w, ai, level);
+    snow_diggers(w, ai, level, ai.walls_planned < max, extra_snow);
+    ice_diggers(w, ai, level, extra_ice);
     if ai.walls_planned >= max || (now.wrapping_sub(ai.next_wall) as i32) < 0 || ai.mode == Mode::Attack {
         return;
     }
-    // (no snow for a piece yet: the diggers are on it)
-    if crate::wall::snow_tiles(w, pid) < crate::wall::PIECE_TILES {
+    // (no snow for a piece yet, besides the next building's: the diggers
+    // are on it)
+    if crate::wall::snow_tiles(w, pid) < crate::wall::PIECE_TILES + extra_snow {
         return;
     }
     // (not in the first minute)
@@ -1035,7 +1086,7 @@ fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
             .workers
             .iter()
             .copied()
-            .filter(|&u| w.units[u].build_wall.is_none() && w.units[u].warmth >= 4 && !matches!(w.units[u].state, State::InBuilding | State::Entering | State::Frozen))
+            .filter(|&u| !building(w, u) && w.units[u].warmth >= 4 && !matches!(w.units[u].state, State::InBuilding | State::Entering | State::Frozen))
             .map(|u| ((w.units[u].x - door.0).abs().max((w.units[u].y - door.1).abs()), u))
             .collect();
         v.sort();
@@ -1066,4 +1117,545 @@ fn walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
     }
     // (nowhere to put it: try again later)
     ai.next_wall = now.wrapping_add(30_000);
+}
+
+// -- everything else: towers, schools, training camps, formations ----------------------
+
+/// Game seconds since the match started (for the log).
+fn secs(w: &World) -> u32 {
+    w.now().wrapping_sub(w.started_at) / 1000
+}
+
+/// A snowballer that has something else to do: up a tower or on its way up
+/// one, or on a school trip (left out of attacks, defending and errands).
+fn busy_elsewhere(w: &World, ai: &Ai, u: usize) -> bool {
+    let un = &w.units[u];
+    ai.tower_guards.contains(&u) || un.tower.is_some() || un.go_tower.is_some() || un.trip.is_some()
+}
+
+/// A worker on a building job (a wall, a tower, a school or training camp).
+fn building(w: &World, u: usize) -> bool {
+    let un = &w.units[u];
+    un.build_wall.is_some() || un.build_tower.is_some() || un.build_hall.is_some()
+}
+
+/// Where an attack wave forms up: plain ground about 6 tiles in front of the
+/// enemy igloo at `door`, on the side towards this player's nearest igloo.
+fn stage_spot(w: &World, pid: Pid, door: (i32, i32)) -> Option<(i32, i32)> {
+    let c = (door.0 + IGLOO_SIZE / 2, door.1 + IGLOO_SIZE / 2);
+    let home = my_igloos(w, pid).into_iter().min_by_key(|&b| (w.buildings[b].x - c.0).pow(2) + (w.buildings[b].y - c.1).pow(2))?;
+    let h = (w.buildings[home].x + IGLOO_SIZE / 2, w.buildings[home].y + IGLOO_SIZE / 2);
+    let (vx, vy) = ((h.0 - c.0) as f64, (h.1 - c.1) as f64);
+    let n = (vx * vx + vy * vy).sqrt();
+    if n < 1.0 {
+        return None;
+    }
+    let at = (c.0 as f64 + vx / n * 6.0, c.1 as f64 + vy / n * 6.0);
+    let plain = |p: (i32, i32)| w.tile(p.0, p.1).is_some_and(|t| t.building.is_none() && t.tower.is_none() && t.hall.is_none() && t.resource.is_none() && t.wall.is_none());
+    let mut best: Option<(f64, (i32, i32))> = None;
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            let p = (at.0.round() as i32 + dx, at.1.round() as i32 + dy);
+            let d = (p.0 as f64 - at.0).powi(2) + (p.1 as f64 - at.1).powi(2);
+            if plain(p) && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, p));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// What it puts up (besides walls), in this order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Project {
+    Camp = 0,
+    School = 1,
+    Tower = 2,
+}
+
+impl Project {
+    fn cost(self) -> &'static [(ResKind, i32)] {
+        match self {
+            Project::Camp => HallKind::TrainingCamp.cost(),
+            Project::School => HallKind::School.cost(),
+            Project::Tower => &crate::tower::COST,
+        }
+    }
+
+    fn needs(self, k: ResKind) -> i32 {
+        self.cost().iter().filter(|c| c.0 == k).map(|c| c.1).sum()
+    }
+}
+
+/// Fish it keeps to warm up with (and a class change or two).
+const FISH_RESERVE: i32 = 8;
+
+/// Its school or training camp (finished or not).
+fn hall_of(w: &World, pid: Pid, kind: HallKind) -> Option<usize> {
+    (0..w.halls.len()).find(|&h| w.halls[h].alive && w.halls[h].kind == kind && w.halls[h].owner == Some(pid))
+}
+
+/// Its towers (finished or not).
+fn towers_of(w: &World, pid: Pid) -> Vec<usize> {
+    (0..w.towers.len()).filter(|&t| w.towers[t].alive && w.towers[t].owner == Some(pid)).collect()
+}
+
+/// The next building it wants (Normal and Hard, not in the first minute or
+/// so): a training camp, a school, then towers (Normal: one, Hard: two);
+/// one there was no room for is tried again later.
+fn next_project(w: &World, ai: &Ai, level: AiLevel) -> Option<Project> {
+    let pid = ai.pid;
+    if level == AiLevel::Easy || my_igloos(w, pid).is_empty() {
+        return None;
+    }
+    let now = w.now();
+    let wait = if level == AiLevel::Hard { 45_000 } else { 75_000 };
+    if now.wrapping_sub(w.started_at) < wait {
+        return None;
+    }
+    let mut want = Vec::new();
+    if hall_of(w, pid, HallKind::TrainingCamp).is_none() {
+        want.push(Project::Camp);
+    }
+    if hall_of(w, pid, HallKind::School).is_none() {
+        want.push(Project::School);
+    }
+    if towers_of(w, pid).len() < if level == AiLevel::Hard { 2 } else { 1 } {
+        want.push(Project::Tower);
+    }
+    want.into_iter().find(|&p| (now.wrapping_sub(ai.no_room_until[p as usize]) as i32) >= 0)
+}
+
+/// (Normal and Hard) The walls as before, and its next building: the snow
+/// and ice for it fetched (`snow_diggers`, `ice_diggers`; walls leave them
+/// alone), and put up by its igloo once it is paid for, keeping some fish
+/// to warm up with (not while defending).
+fn buildings(w: &mut World, ai: &mut Ai, level: AiLevel) {
+    let project = next_project(w, ai, level);
+    let (snow, ice) = project.map(|p| (p.needs(ResKind::Snow).max(0) as usize, p.needs(ResKind::Ice))).unwrap_or((0, 0));
+    walls(w, ai, level, snow, ice);
+    let Some(p) = project else { return };
+    let now = w.now();
+    if ai.mode == Mode::Defend || (now.wrapping_sub(ai.next_build) as i32) < 0 {
+        return;
+    }
+    let pid = ai.pid;
+    let short = p.cost().iter().any(|&(k, n)| crate::tower::stock(w, pid, k) < n + if k == ResKind::Fish { FISH_RESERVE } else { 0 });
+    if short {
+        return;
+    }
+    let placed = match p {
+        Project::Camp => place_hall(w, ai, level, HallKind::TrainingCamp),
+        Project::School => place_hall(w, ai, level, HallKind::School),
+        Project::Tower => place_tower(w, ai, level),
+    };
+    match placed {
+        Some(true) => ai.next_build = now.wrapping_add(15_000),
+        // (no worker free just now)
+        Some(false) => ai.next_build = now.wrapping_add(8_000),
+        // (no room for it: the next one first, this one later)
+        None => ai.no_room_until[p as usize] = now.wrapping_add(120_000),
+    }
+}
+
+/// Its free workers nearest to `at` (not building, carrying or changing
+/// class; warm), at most `n`.
+fn free_workers_near(w: &World, ai: &Ai, at: (i32, i32), n: usize) -> Vec<usize> {
+    let mut v: Vec<(i32, usize)> = ai
+        .workers
+        .iter()
+        .copied()
+        .filter(|&u| {
+            let un = &w.units[u];
+            !building(w, u) && un.holding.is_none() && un.warmth >= 5 && !un.switch_pending && !matches!(un.state, State::InBuilding | State::Entering | State::Frozen)
+        })
+        .map(|u| ((w.units[u].x - at.0).abs().max((w.units[u].y - at.1).abs()), u))
+        .collect();
+    v.sort();
+    v.into_iter().take(n).map(|x| x.1).collect()
+}
+
+/// The way from `from` to the nearest enemy igloo (a unit vector; none:
+/// nothing).
+fn enemy_way(w: &World, pid: Pid, from: (i32, i32)) -> (f64, f64) {
+    let centre = |b: usize| (w.buildings[b].x + IGLOO_SIZE / 2, w.buildings[b].y + IGLOO_SIZE / 2);
+    let e = (0..w.buildings.len())
+        .filter(|&b| w.buildings[b].player.is_some() && !alliance::friendly(w, w.buildings[b].player, Some(pid)))
+        .min_by_key(|&b| (centre(b).0 - from.0).pow(2) + (centre(b).1 - from.1).pow(2));
+    let Some(b) = e else { return (0.0, 0.0) };
+    let (dx, dy) = ((centre(b).0 - from.0) as f64, (centre(b).1 - from.1) as f64);
+    let n = (dx * dx + dy * dy).sqrt().max(1e-6);
+    (dx / n, dy / n)
+}
+
+/// Where its school or training camp goes (top left tile): 5 to 12 tiles
+/// from its igloo `home`, on the side away from its enemies, and with that
+/// igloo the nearest one (so it goes with it).
+fn hall_spot(w: &World, pid: Pid, home: usize) -> Option<(i32, i32)> {
+    let b = &w.buildings[home];
+    let c = (b.x + IGLOO_SIZE / 2, b.y + IGLOO_SIZE / 2);
+    let way = enemy_way(w, pid, c);
+    let half = crate::hall::SIZE / 2;
+    let mut cands: Vec<(i64, (i32, i32))> = Vec::new();
+    for dy in -12..=12i32 {
+        for dx in -12..=12i32 {
+            let d = ((dx * dx + dy * dy) as f64).sqrt();
+            if (5.0..=12.0).contains(&d) {
+                // (near, and away from the enemy)
+                let score = d + 4.0 * (dx as f64 * way.0 + dy as f64 * way.1) / d;
+                cands.push(((score * 100.0) as i64, (c.0 + dx - half, c.1 + dy - half)));
+            }
+        }
+    }
+    cands.sort();
+    cands.into_iter().map(|c| c.1).find(|&(x, y)| crate::hall::can_place(w, x, y) && crate::hall::closest_igloo_to(w, x, y) == Some(home))
+}
+
+/// Where its tower goes (top left tile): 5 to 9 tiles from its igloo
+/// `home`, towards the nearest enemy, and away from its other towers.
+fn tower_spot(w: &World, pid: Pid, home: usize) -> Option<(i32, i32)> {
+    let b = &w.buildings[home];
+    let c = (b.x + IGLOO_SIZE / 2, b.y + IGLOO_SIZE / 2);
+    let way = enemy_way(w, pid, c);
+    let mine = towers_of(w, pid);
+    let mut cands: Vec<(i64, (i32, i32))> = Vec::new();
+    for dy in -9..=9i32 {
+        for dx in -9..=9i32 {
+            let d = ((dx * dx + dy * dy) as f64).sqrt();
+            if (5.0..=9.0).contains(&d) {
+                let score = d - 5.0 * (dx as f64 * way.0 + dy as f64 * way.1) / d;
+                cands.push(((score * 100.0) as i64, (c.0 + dx - 1, c.1 + dy - 1)));
+            }
+        }
+    }
+    cands.sort();
+    cands.into_iter().map(|c| c.1).find(|&(x, y)| crate::tower::can_place(w, x, y) && mine.iter().all(|&t| (w.towers[t].x - x).abs().max((w.towers[t].y - y).abs()) >= 6))
+}
+
+/// Put up its school or training camp. None: no room for it; Some(false):
+/// no worker free (or it couldn't).
+fn place_hall(w: &mut World, ai: &Ai, level: AiLevel, kind: HallKind) -> Option<bool> {
+    let pid = ai.pid;
+    let home = *my_igloos(w, pid).first()?;
+    let (x, y) = hall_spot(w, pid, home)?;
+    let workers = free_workers_near(w, ai, (x + 2, y + 2), if level == AiLevel::Hard { 3 } else { 2 });
+    if workers.is_empty() {
+        return Some(false);
+    }
+    let r = crate::hall::place(w, kind, Some(pid), x, y, &workers);
+    if crate::unit::throw_log() {
+        println!("AI t={} {} puts up a {} at {},{} ({} workers): {:?}", secs(w), w.player_name(pid), kind.name().to_lowercase(), x, y, workers.len(), r.as_ref().map(|_| ()));
+    }
+    Some(r.is_ok())
+}
+
+/// Put up a tower (like `place_hall`).
+fn place_tower(w: &mut World, ai: &Ai, level: AiLevel) -> Option<bool> {
+    let pid = ai.pid;
+    let home = *my_igloos(w, pid).first()?;
+    let (x, y) = tower_spot(w, pid, home)?;
+    let workers = free_workers_near(w, ai, (x + 1, y + 1), if level == AiLevel::Hard { 3 } else { 2 });
+    if workers.is_empty() {
+        return Some(false);
+    }
+    let r = crate::tower::place(w, Some(pid), x, y, &workers);
+    if crate::unit::throw_log() {
+        println!("AI t={} {} puts up a tower at {},{} ({} workers): {:?}", secs(w), w.player_name(pid), x, y, workers.len(), r.as_ref().map(|_| ()));
+    }
+    Some(r.is_ok())
+}
+
+/// Snowballers up each of its finished towers (Normal: two, Hard: three):
+/// idle warm ones from near it.  Up there they shoot far and can't be hit
+/// from the ground; they come down by themselves when cold.
+fn man_towers(w: &mut World, ai: &mut Ai, level: AiLevel) {
+    let pid = ai.pid;
+    let per = if level == AiLevel::Hard { crate::tower::MAX_INSIDE } else { 2 };
+    for t in towers_of(w, pid) {
+        if !w.towers[t].built() {
+            continue;
+        }
+        let have = (0..w.units.len()).filter(|&u| w.igloo_player(u) == Some(pid) && (w.units[u].tower == Some(t) || w.units[u].go_tower == Some(t))).count();
+        if have >= per {
+            continue;
+        }
+        let (tx, ty) = (w.towers[t].x, w.towers[t].y);
+        let mut cands: Vec<(i32, usize)> = ai
+            .units
+            .iter()
+            .copied()
+            .filter(|&u| !ai.attacking.contains(&u) && !ai.defenders.contains(&u) && !ai.runners.contains_key(&u) && !busy_elsewhere(w, ai, u))
+            .filter(|&u| w.units[u].warmth >= 8 && !matches!(w.units[u].state, State::InBuilding | State::Entering | State::Frozen))
+            .map(|u| ((w.units[u].x - tx).abs().max((w.units[u].y - ty).abs()), u))
+            .filter(|&(d, _)| d <= 20)
+            .collect();
+        cands.sort();
+        for (_, u) in cands.into_iter().take(per - have) {
+            if crate::tower::order(w, u, t) {
+                ai.tower_guards.insert(u);
+                if crate::unit::throw_log() {
+                    println!("AI t={} {} sends snowballer {} up its tower {}", secs(w), w.player_name(pid), u, t);
+                }
+            }
+        }
+    }
+}
+
+/// An enemy tower by the fighting (attacking or defending), or by one of
+/// its igloos (it shoots everybody at home): when three or more of its warm
+/// snowballers are near it, they go up it to fight on its deck and take it
+/// (an empty one is theirs at once).
+fn raid_towers(w: &mut World, ai: &mut Ai, _level: AiLevel) {
+    let pid = ai.pid;
+    let homes: Vec<(i32, i32)> = my_igloos(w, pid).into_iter().map(|b| (w.buildings[b].x + IGLOO_SIZE / 2, w.buildings[b].y + IGLOO_SIZE / 2)).collect();
+    for t in 0..w.towers.len() {
+        let tw = &w.towers[t];
+        if !tw.alive || !tw.built() || alliance::friendly(w, tw.owner, Some(pid)) {
+            continue;
+        }
+        let (tx, ty) = (tw.x, tw.y);
+        let by_home = homes.iter().any(|&(hx, hy)| (hx - tx).abs().max((hy - ty).abs()) <= 12);
+        if ai.mode == Mode::Build && !by_home {
+            continue;
+        }
+        let mine_up = (0..w.units.len()).filter(|&u| w.igloo_player(u) == Some(pid) && (w.units[u].tower == Some(t) || w.units[u].go_tower == Some(t))).count();
+        let room = crate::tower::MAX_INSIDE.saturating_sub(mine_up);
+        if room == 0 {
+            continue;
+        }
+        let mut near: Vec<(i32, usize)> = ai
+            .units
+            .iter()
+            .copied()
+            .filter(|&u| !ai.runners.contains_key(&u) && !busy_elsewhere(w, ai, u) && w.units[u].warmth >= 8 && !matches!(w.units[u].state, State::InBuilding | State::Entering | State::Frozen))
+            .map(|u| ((w.units[u].x - tx).abs().max((w.units[u].y - ty).abs()), u))
+            .filter(|&(d, _)| d <= 9)
+            .collect();
+        // (up there they fight alone: only with enough of them)
+        if near.len() + mine_up < 3 {
+            continue;
+        }
+        near.sort();
+        for (_, u) in near.into_iter().take(room) {
+            if crate::tower::order(w, u, t) {
+                ai.attacking.remove(&u);
+                ai.defenders.remove(&u);
+                ai.tower_guards.insert(u);
+                if crate::unit::throw_log() {
+                    println!("AI t={} {} sends snowballer {} up enemy tower {}", secs(w), w.player_name(pid), u, t);
+                }
+            }
+        }
+    }
+}
+
+/// How many of its snowballers carry a power-up or are fetching one
+/// (a share).
+fn powered_share(w: &World, ai: &Ai) -> f64 {
+    let all: Vec<usize> = ai.units.iter().chain(ai.guarding.iter()).copied().collect();
+    if all.is_empty() {
+        return 1.0;
+    }
+    all.iter().filter(|&&u| crate::plugins::carried(w, u).is_some() || w.units[u].trip.is_some()).count() as f64 / all.len() as f64
+}
+
+/// Snowballers from its training camp (Normal: one, Hard: two in its queue;
+/// one more while defending) while it has the fish (keeping some to warm up
+/// with, and what its next building needs; with a school, while fewer than
+/// half its snowballers have power-ups, the price of one more for the
+/// school); with a school, the new ones fetch rapid fire there first.
+fn train(w: &mut World, ai: &mut Ai, level: AiLevel) {
+    let pid = ai.pid;
+    let Some(camp) = hall_of(w, pid, HallKind::TrainingCamp).filter(|&h| w.halls[h].built()) else { return };
+    let mut want = if level == AiLevel::Hard { 2 } else { 1 };
+    if ai.mode == Mode::Defend {
+        want += 1;
+    }
+    let for_school = if crate::school::has_school(w, Some(pid)) && powered_share(w, ai) < 0.5 { crate::school::price(PowerKind::Defense) } else { 0 };
+    let keep = FISH_RESERVE + next_project(w, ai, level).map(|p| p.needs(ResKind::Fish)).unwrap_or(0) + for_school;
+    let fish = crate::tower::stock(w, pid, ResKind::Fish);
+    if w.halls[camp].queue < want && fish >= keep + crate::camp::TRAIN_FISH && crate::camp::queue(w, camp, Some(pid), 1).is_ok() && crate::unit::throw_log() {
+        println!("AI t={} {} trains a snowballer ({} in the queue)", secs(w), w.player_name(pid), w.halls[camp].queue);
+    }
+    let recruit = crate::school::has_school(w, Some(pid)).then_some(PowerKind::DoubleSnowball);
+    if w.halls[camp].recruit != recruit {
+        crate::camp::set(w, camp, Some(pid), crate::camp::Setting::Recruit(recruit));
+    }
+}
+
+/// (with a school) Power-ups for its idle snowballers while it has fish to
+/// spare (Normal: one every 6 s, Hard: two every 3 s): what its army lacks
+/// most of about half rapid fire, a third defense and the rest range.
+fn shop(w: &mut World, ai: &mut Ai, level: AiLevel) {
+    let pid = ai.pid;
+    if !crate::school::has_school(w, Some(pid)) {
+        return;
+    }
+    let now = w.now();
+    if (now.wrapping_sub(ai.next_shop) as i32) < 0 {
+        return;
+    }
+    ai.next_shop = now.wrapping_add(if level == AiLevel::Hard { 3000 } else { 6000 });
+    let keep = FISH_RESERVE + next_project(w, ai, level).map(|p| p.needs(ResKind::Fish)).unwrap_or(0);
+    let mut budget = crate::tower::stock(w, pid, ResKind::Fish) - keep;
+    if budget < crate::school::price(PowerKind::DoubleSnowball) {
+        return;
+    }
+    let all: Vec<usize> = ai.units.iter().copied().chain(ai.guarding.iter().copied()).collect();
+    if all.is_empty() {
+        return;
+    }
+    let mut count: Vec<(PowerKind, f64, usize)> = [(PowerKind::DoubleSnowball, 0.45), (PowerKind::Defense, 0.3), (PowerKind::Range, 0.25)]
+        .into_iter()
+        .map(|(p, share)| (p, share, all.iter().filter(|&&u| crate::plugins::carried(w, u) == Some(p) || w.units[u].trip == Some(p)).count()))
+        .collect();
+    let school_at = |w: &World, u: usize| crate::school::nearest_school(w, Some(pid), (w.units[u].x, w.units[u].y)).map(|h| crate::hall::middle(&w.halls[h]));
+    let mut idle: Vec<(i32, usize)> = ai
+        .units
+        .iter()
+        .copied()
+        .filter(|&u| !ai.attacking.contains(&u) && !ai.defenders.contains(&u) && !ai.runners.contains_key(&u) && !busy_elsewhere(w, ai, u))
+        .filter(|&u| crate::plugins::carried(w, u).is_none() && w.units[u].warmth >= 6 && !matches!(w.units[u].state, State::InBuilding | State::Entering | State::Frozen))
+        .filter_map(|u| school_at(w, u).map(|s| ((w.units[u].x - s.0).abs().max((w.units[u].y - s.1).abs()), u)))
+        .collect();
+    idle.sort();
+    let n = if level == AiLevel::Hard { 2 } else { 1 };
+    let total = all.len() as f64;
+    for (_, u) in idle.into_iter().take(n) {
+        // (what the army lacks most, if there is the fish; else rapid fire)
+        count.sort_by(|a, b| (a.2 as f64 / total - a.1).partial_cmp(&(b.2 as f64 / total - b.1)).unwrap_or(std::cmp::Ordering::Equal));
+        let Some(i) = (0..count.len()).find(|&i| crate::school::price(count[i].0) <= budget) else { break };
+        let p = count[i].0;
+        let plan = crate::school::order(w, Some(pid), p, &[u]);
+        if plan.go.is_empty() {
+            continue;
+        }
+        budget -= plan.fish;
+        count[i].2 += 1;
+        if crate::unit::throw_log() {
+            println!("AI t={} {} sends snowballer {} to school for {}", secs(w), w.player_name(pid), u, p.label().to_lowercase());
+        }
+    }
+}
+
+/// (every 20 s) Enemy wall tiles right by its igloos (penning it in): its
+/// workers take them down (Normal: one, Hard: two).
+fn clear_walls(w: &mut World, ai: &mut Ai, level: AiLevel) {
+    let now = w.now();
+    if (now.wrapping_sub(ai.next_clear) as i32) < 0 {
+        return;
+    }
+    ai.next_clear = now.wrapping_add(20_000);
+    let pid = ai.pid;
+    let homes: Vec<(i32, i32)> = my_igloos(w, pid).into_iter().map(|b| (w.buildings[b].x + IGLOO_SIZE / 2, w.buildings[b].y + IGLOO_SIZE / 2)).collect();
+    let near_home = |x: i32, y: i32| homes.iter().any(|&(bx, by)| (x - bx).abs().max((y - by).abs()) <= 6);
+    let theirs: Vec<usize> = (0..w.walls.len())
+        .filter(|&i| {
+            let s = &w.walls[i];
+            s.alive && s.dismantle.is_none() && s.builder.is_some_and(|b| !alliance::friendly(w, Some(b), Some(pid))) && near_home(s.x, s.y)
+        })
+        .take(8)
+        .collect();
+    let Some(&first) = theirs.first() else { return };
+    let at = (w.walls[first].x, w.walls[first].y);
+    let workers = free_workers_near(w, ai, at, if level == AiLevel::Hard { 2 } else { 1 });
+    if workers.is_empty() {
+        return;
+    }
+    let n = crate::wall::dismantle(w, Some(pid), &theirs, &workers);
+    if n > 0 && crate::unit::throw_log() {
+        println!("AI t={} {} takes down {} enemy wall tiles by its igloo", secs(w), w.player_name(pid), n);
+    }
+}
+
+/// Test hook (SNOWBALLZ_RAID_TEST, with SNOWBALLZ_AUTOPLAY): the nearest
+/// enemy gets a finished tower 7 tiles from my igloo with one of its
+/// snowballers up it; my computer player should go up and take it.  Every
+/// 2 s who has the tower and who is up it.
+pub fn raid_test(w: &mut World, elapsed: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(3000);
+    static TOWER: AtomicU32 = AtomicU32::new(u32::MAX);
+    if elapsed < NEXT.load(Ordering::Relaxed) || !w.started {
+        return;
+    }
+    NEXT.store(elapsed + 2000, Ordering::Relaxed);
+    let Some(me) = w.me else { return };
+    // (=walls: an enemy wall piece right by my igloo instead; my computer
+    // player's workers should take it down)
+    if std::env::var("SNOWBALLZ_RAID_TEST").as_deref() == Ok("walls") {
+        static BUILT: AtomicU32 = AtomicU32::new(0);
+        let enemy = w.players.keys().copied().find(|&p| p != me && !my_igloos(w, p).is_empty());
+        let Some(&home) = my_igloos(w, me).first() else { return };
+        if BUILT.swap(1, Ordering::Relaxed) == 0 {
+            let (bx, by) = (w.buildings[home].x, w.buildings[home].y);
+            let tiles: Vec<(i32, i32)> = (-1..=4).map(|dx| (bx + dx, by + IGLOO_SIZE + 2)).collect();
+            let n = crate::wall::test_build(w, enemy, &tiles, (0, -1));
+            println!("RAIDTEST t={} enemy {:?} wall of {} tiles below my igloo", elapsed, enemy, n);
+            return;
+        }
+        let left = (0..w.walls.len()).filter(|&i| w.walls[i].alive && w.walls[i].builder == enemy).count();
+        let working = (0..w.units.len()).filter(|&u| w.igloo_player(u) == Some(me) && w.units[u].build_wall.is_some()).count();
+        println!("RAIDTEST t={} enemy wall tiles left {} (my workers on walls {})", elapsed, left, working);
+        return;
+    }
+    let t = TOWER.load(Ordering::Relaxed);
+    if t == u32::MAX {
+        let Some(&home) = my_igloos(w, me).first() else { return };
+        let c = (w.buildings[home].x + IGLOO_SIZE / 2, w.buildings[home].y + IGLOO_SIZE / 2);
+        let way = enemy_way(w, me, c);
+        let enemy = (0..w.buildings.len())
+            .filter(|&b| w.buildings[b].player.is_some_and(|p| p != me))
+            .min_by_key(|&b| (w.buildings[b].x - c.0).pow(2) + (w.buildings[b].y - c.1).pow(2))
+            .and_then(|b| w.buildings[b].player);
+        let Some(enemy) = enemy else { return };
+        let spot = (0..40).map(|i| {
+            let a = (i as f64) * 0.157 + way.1.atan2(way.0);
+            (c.0 + (a.cos() * 7.0).round() as i32, c.1 + (a.sin() * 7.0).round() as i32)
+        }).find(|&(x, y)| crate::tower::can_place(w, x, y));
+        let Some((x, y)) = spot else { println!("RAIDTEST no room"); return };
+        if let Some(b) = my_igloos(w, enemy).first().copied() {
+            for &(k, n) in &crate::tower::COST {
+                w.add_storage(b, k, n);
+            }
+        }
+        match crate::tower::place(w, Some(enemy), x, y, &[]) {
+            Ok(ti) => {
+                w.towers[ti].work = crate::tower::BUILD_MS;
+                // (one of theirs up it)
+                if let Some(u) = (0..w.units.len()).find(|&u| w.igloo_player(u) == Some(enemy) && w.units[u].kind == UnitKind::Snowballer && w.units[u].warmth >= 8 && w.units[u].state != State::InBuilding) {
+                    crate::tower::order(w, u, ti);
+                }
+                println!("RAIDTEST t={} tower {} of player {} at {},{} by my igloo", elapsed, ti, enemy, x, y);
+                TOWER.store(ti as u32, Ordering::Relaxed);
+            }
+            Err(e) => println!("RAIDTEST {}", e),
+        }
+        return;
+    }
+    let tw = &w.towers[t as usize];
+    let up: Vec<String> = tw.inside.iter().map(|&u| format!("{}:{:?}", u, w.igloo_player(u))).collect();
+    let going = (0..w.units.len()).filter(|&u| w.units[u].go_tower == Some(t as usize)).count();
+    println!("RAIDTEST t={} tower {} owner {:?} up [{}] going {}", elapsed, t, tw.owner, up.join(" "), going);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_buildings_cost_what_a_players_do() {
+        for (p, kind) in [(Project::Camp, Some(HallKind::TrainingCamp)), (Project::School, Some(HallKind::School)), (Project::Tower, None)] {
+            let cost: Vec<(ResKind, i32)> = match kind {
+                Some(k) => k.cost().to_vec(),
+                None => crate::tower::COST.to_vec(),
+            };
+            for k in [ResKind::Fish, ResKind::Snow, ResKind::Ice] {
+                let want: i32 = cost.iter().filter(|c| c.0 == k).map(|c| c.1).sum();
+                assert_eq!(p.needs(k), want, "{:?} {:?}", p, k);
+            }
+        }
+        assert_eq!(Project::Camp.needs(ResKind::Fish), 0);
+        assert_eq!(Project::School.needs(ResKind::Fish), 10);
+    }
 }

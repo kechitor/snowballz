@@ -153,12 +153,60 @@ an ice upgrade. Walls belong to nobody: what matters is which way they face.
   layers of wall), do they work from the front. Nobody can step onto a wall tile that
   is going up, and a penguin standing on one is moved off it.
 
+### Schools and training camps
+Select workers and use the **School** or **Training camp** button in their
+command bar, then click where it goes (4 x 4 tiles, not right by an igloo, a
+tower or another one). A school costs 10 fish, 20 snow and 10 ice, a training
+camp 30 snow and 10 ice, paid when placed; either takes 90 seconds of work for
+one worker (more workers build faster;
+right-click it with workers to help). Click one of yours to see its panel in
+place of the command bar (`Escape` or a click elsewhere closes it). Penguins go
+in and come out by its back door, like an igloo's.
+
+A school or training camp goes with the igloo nearest to it: whoever takes
+that igloo takes it too, finished or not. A dashed line shows which igloo
+that is when you place one or click it (placing one by somebody else's igloo
+warns you). A taken camp's training is called off (its old owner gets the fish
+back) and its settings start afresh; the old owner's pupils come out with
+their fish back.
+
+* **School:** snowballers buy power-ups there: **Rapid fire** 2 fish,
+  **Defense** 4 fish, **Range** 4 fish. Select snowballers and press `Q` / `E`
+  / `R`, or use the buttons that show up in their command bar once you have a
+  school (they show what it costs, and how many already have it). The ones
+  without that power-up walk to your nearest school (paid at once), go in by
+  its back door for 5 seconds, safe from snowballs, and come out with it; then
+  they go back to their place, or back up their tower. One that had another power-up leaves it
+  at the school's door for somebody else. The fish comes back if a trip is cut
+  short: frozen or too cold on the way, sent somewhere else, stopped (`O`), or
+  sent to change class. A new order for one already inside: it finishes first,
+  then goes. A school's power-up is like one found on the map: one each, and
+  lost when frozen.
+* **Training camp:** trains new snowballers (not workers), 5 fish and 20
+  seconds each, paid when queued. In its panel: **Train** (`Q`; `Shift`+`Q`:
+  5) adds to its queue (up to 20), **Cancel** (`Delete` / `Backspace`) takes
+  the last one off with its fish back, **Repeat** (`R`) trains another
+  whenever the queue runs out, while the fish lasts, and **Then school** (`E`)
+  sends each new one to a school for a power-up first (rapid fire, defense or
+  range; paid then). Right-click the map (or the minimap) to set where new
+  snowballers go; right-click the camp, or press **Rally point**, to clear it
+  (they then wait in front of the camp). They come out of its back door and
+  live in your igloo nearest the camp.
+* Computer players (Normal and Hard) build and use them too.
+
 ### Computer players
 Each computer player has a level: **Easy**, **Normal** or **Hard**. New games
 use the level set in Settings; during a match the host (or the single
 player) can change any of them in the players panel (`P`). They gather,
-attack, defend their igloos and make alliances; Normal and Hard also pick up
-power-ups, switch penguins between worker and snowballer, and build walls.
+attack, defend their igloos and make alliances; Normal and Hard use
+everything else too: they pick up power-ups, switch penguins between worker
+and snowballer, build walls and give them ice, put up a training camp, a
+school and towers by their igloos (Hard: two towers) and fetch the snow and
+ice for them, man their towers, train snowballers (that first fetch rapid
+fire from their school), send snowballers to school for power-ups, attack in
+formation, climb and take enemy towers by the fighting or by their igloos,
+and take down enemy walls built right by their igloos. Building up a long
+time, they grow impatient and attack sooner.
 
 Controls
 --------
@@ -177,6 +225,9 @@ Controls
 | `U` (workers selected) | ice upgrade: drag a box over snow wall (1 ice for every 8 tiles) |
 | `T` (workers selected) | take wall tiles down: drag a box over them |
 | right click a wall | workers: build / patch up / finish it; snowballers: knock it down (from its front) |
+| `Q` / `E` / `R` (snowballers selected, a finished school of yours) | they go to school for rapid fire (2 fish) / defense (4 fish) / range (4 fish); only the ones without it go |
+| left click your school or training camp | its panel instead of the command bar; `Escape` closes it |
+| `Q` / `Shift`+`Q`, `Delete`, `R`, `E` (your training camp selected) | train 1 / 5 snowballers, cancel the last one, Repeat on / off, the power-up new ones fetch first; right click the map: where they go |
 | `X` | change the class of the selected penguins (worker ⇄ snowballer): they go into their igloo and 10 seconds later come out as the other class; 1 fish each |
 | `Ctrl`+`1`..`9` | make the selected penguins a squad |
 | `Shift`+`1`..`9` | add the selected penguins to that squad |
